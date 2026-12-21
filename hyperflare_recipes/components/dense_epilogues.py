@@ -42,23 +42,9 @@ from hyperflare_recipes.components.rotary import _rotate_grouped
 DENSE_ROPE_MAX_ROWS_QB = 1280
 DENSE_ROPE_MAX_ROWS_INDEX_Q = 128
 
-# In auto activation mode, SM120 uses MXFP8 A16 TC-GEMV up to M <= 28 (crossing over at M >= 29),
-# whereas unified-memory 48-SM SM121 crosses over to fused MXFP8 activation quantization at M >= 10.
+# In auto activation mode, M <= 28 uses MXFP8 A16 TC-GEMV without quantizing activations.
+# From M >= 29, dense MXFP8 execution quantizes activations and benefits from fused SwiGLU+quant.
 SWIGLU_QUANT_MIN_AUTO_ROWS = 29
-SWIGLU_QUANT_MIN_AUTO_ROWS_SM121 = 10
-
-
-def is_sm121(device: torch.device | str | None) -> bool:
-    """Return True when ``device`` resolves to a live SM121 CUDA device."""
-    if device is None or not torch.cuda.is_available():
-        return False
-    dev = torch.device(device)
-    if dev.type != "cuda":
-        return False
-    idx = 0 if dev.index is None else int(dev.index)
-    if not (0 <= idx < torch.cuda.device_count()):
-        return False
-    return torch.cuda.get_device_capability(idx) == (12, 1)
 
 
 def uses_quantized_dense_activation(
@@ -78,12 +64,7 @@ def uses_quantized_dense_activation(
     if activation_mode == "auto":
         if bool(getattr(session, "native_dense_activations", False)):
             return True
-        min_rows = (
-            SWIGLU_QUANT_MIN_AUTO_ROWS_SM121
-            if is_sm121(device)
-            else SWIGLU_QUANT_MIN_AUTO_ROWS
-        )
-        return int(rows) >= min_rows
+        return int(rows) >= SWIGLU_QUANT_MIN_AUTO_ROWS
     return False
 
 # In auto activation mode, M <= 80 admits SM120 NVFP4 A16 TC-GEMV candidates.

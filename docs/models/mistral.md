@@ -157,11 +157,12 @@
   bitwidth tiers per MoE layer) through `b12x` ungated `clamped_relu2`
   (`limit=16.0`) `PreparedProjectionTrellisWeights`, alongside BF16 or EXL3
   `mul1` MTP drafter projections. Passing `--host-mapped-weights {auto,on,off}`
-  (`auto` enables host mapping on discrete GPUs with at most 36 GiB VRAM during
-  export; `on` enables it unconditionally; `off` keeps tensors in VRAM) places
-  `tok_embeddings.weight`, `lm_head.weight`, and 2D+ `PixtralVisionWeights`
-  tensors in pinned host-mapped memory and subtracts them from resident GPU
-  weight sizing.
+  (`auto` enables host mapping on discrete GPUs with at most 36 GiB VRAM for
+  EXL3 and `--offload-only` tiered offload; `on` enables it unconditionally;
+  `off` keeps tensors in VRAM) places replicated input embeddings, HF/EXL3
+  `lm_head` weights (native consolidated `output.weight` remains in VRAM), and
+  2D+ `PixtralVisionWeights` tensors in pinned host-mapped memory and subtracts
+  them from resident GPU weight sizing.
 - **Flags (`Mistral5Parameters`):** `--native-dense-activations`,
   `--no-stream-overlap`, `--no-context-parallel`,
   `--draft-head-quantization {nvfp4,mxfp8}`, `--draft-vocab-size TOKENS`,

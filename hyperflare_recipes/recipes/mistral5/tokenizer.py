@@ -35,6 +35,7 @@ def _bytes_to_unicode() -> dict[int, str]:
 
 
 _BYTE_ENCODER: dict[int, str] = _bytes_to_unicode()
+_BYTE_DECODER: dict[str, int] = {ch: byte for byte, ch in _BYTE_ENCODER.items()}
 
 
 def _encode_token_bytes(raw: bytes) -> str:
@@ -264,6 +265,48 @@ def runtime_assets(
     return assets
 
 
+def _parse_hf_tokenizer_tables(
+    tokenizer_path: Path,
+) -> tuple[int, int, dict[bytes, int]]:
+    """Parse a byte-level BPE ``tokenizer.json`` into ``(vocab_size, num_special, bpe_ranks)``."""
+    payload = json.loads(tokenizer_path.read_text(encoding="utf-8"))
+    if not isinstance(payload, Mapping):
+        raise ValueError(f"{tokenizer_path}: expected a JSON object")
+    model = payload.get("model")
+    if not isinstance(model, Mapping) or not isinstance(model.get("vocab"), Mapping):
+        raise ValueError(f"{tokenizer_path}: missing BPE model.vocab object")
+    raw_vocab: Mapping[str, Any] = model["vocab"]
+    added = payload.get("added_tokens") or ()
+    special_ids = sorted(
+        int(entry["id"]) for entry in added if isinstance(entry, Mapping) and "id" in entry
+    )
+    num_special = 0
+    for expected_id, tok_id in enumerate(special_ids):
+        if tok_id != expected_id:
+            break
+        num_special = expected_id + 1
+    all_ids = [int(v) for v in raw_vocab.values()] + special_ids
+    vocab_size = (max(all_ids) + 1) if all_ids else 0
+    bpe_ranks: dict[bytes, int] = {}
+    for tok_str, tok_id_raw in raw_vocab.items():
+        tok_id = int(tok_id_raw)
+        if tok_id < num_special:
+            continue
+        rank = tok_id - num_special
+        try:
+            raw_bytes = bytes(_BYTE_DECODER[ch] for ch in tok_str)
+        except KeyError as exc:
+            raise ValueError(
+                f"{tokenizer_path}: token id {tok_id} is not valid GPT-2 byte-level BPE"
+            ) from exc
+        if rank < 256 and raw_bytes != bytes([rank]):
+            raise ValueError(
+                f"{tokenizer_path}: base byte rank {rank} must map to byte 0x{rank:02x}"
+            )
+        bpe_ranks[raw_bytes] = rank
+    return vocab_size, num_special, bpe_ranks
+
+
 def build_draft_vocab_shortlist(
     snapshot: str | Path,
     draft_vocab_size: int,
@@ -275,8 +318,9 @@ def build_draft_vocab_shortlist(
     Preserves all Tekken special/control tokens (``0..num_special-1``) and all 256 base
     single-byte tokens (``num_special..num_special+255``), then fills the remaining budget
     with lowest-rank Tekken BPE merges split 3:1 between pure-ASCII and multilingual UTF-8
-    tokens (backfilling from whichever pool has remaining entries). Falls back to
-    ``0..draft_vocab_size-1`` when ``tekken.json`` is absent or smaller than ``draft_vocab_size``.
+    tokens (backfilling from whichever pool has remaining entries). Supports both
+    ``tekken.json`` and Hugging Face ``tokenizer.json`` snapshots, failing closed when
+    neither file is present or when ``draft_vocab_size`` cannot preserve byte completeness.
     """
     if type(draft_vocab_size) is not int or not (128 <= draft_vocab_size < full_vocab_size):
         raise ValueError(
@@ -284,15 +328,31 @@ def build_draft_vocab_shortlist(
         )
     if draft_vocab_size % 128 != 0:
         raise ValueError(f"draft_vocab_size must be divisible by 128, got {draft_vocab_size}")
-    tekken_path = _resolve_tekken_path(snapshot)
-    if not tekken_path.is_file():
-        return list(range(draft_vocab_size))
-    data = _load_tekken_payload(tekken_path)
-    _, vocab_size, num_special, _, bpe_ranks = _parse_tekken_tables(data)
+    snap_path = Path(snapshot)
+    tekken_path = _resolve_tekken_path(snap_path)
+    if tekken_path.is_file():
+        data = _load_tekken_payload(tekken_path)
+        _, vocab_size, num_special, _, bpe_ranks = _parse_tekken_tables(data)
+    else:
+        tok_json = (
+            (snap_path / "tokenizer.json")
+            if snap_path.is_dir()
+            else snap_path
+        )
+        if not (tok_json.is_file() and tok_json.name == "tokenizer.json"):
+            raise FileNotFoundError(
+                f"build_draft_vocab_shortlist requires tekken.json or tokenizer.json in {snap_path}"
+            )
+        vocab_size, num_special, bpe_ranks = _parse_hf_tokenizer_tables(tok_json)
+    min_byte_complete = num_special + min(256, max(0, vocab_size - num_special))
+    if draft_vocab_size < min_byte_complete:
+        raise ValueError(
+            f"draft_vocab_size must be at least {min_byte_complete} to preserve all "
+            f"{num_special} special tokens and base byte tokens, got {draft_vocab_size}"
+        )
     if vocab_size <= draft_vocab_size:
         return list(range(draft_vocab_size))
-    base_count = min(draft_vocab_size, num_special + 256)
-    selected: list[int] = list(range(base_count))
+    selected: list[int] = list(range(min_byte_complete))
     remaining = draft_vocab_size - len(selected)
     if remaining <= 0:
         return selected

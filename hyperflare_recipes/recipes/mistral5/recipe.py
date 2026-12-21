@@ -49,6 +49,7 @@ _NANO_PLAIN_PAGE_BYTES = 337_920
 _NANO_SPECULATIVE_PAGE_BYTES = 411_904
 _VOCAB_SIZE = 262_144
 _NANO_HIDDEN_SIZE = 3_072
+_NANO_EXPERT_HIDDEN_DIM = 4_096
 _FLASH_HIDDEN_SIZE = 5_632
 _LOW_VRAM_HOST_OFFLOAD_MAX_BYTES = 36 << 30
 _NANO_EMBEDDING_BYTES = _VOCAB_SIZE * _NANO_HIDDEN_SIZE * 2
@@ -101,6 +102,29 @@ def _is_low_vram_discrete_gpus(gpus: Sequence[Any]) -> bool:
         and int(getattr(gpu, "total_bytes", 0)) <= _LOW_VRAM_HOST_OFFLOAD_MAX_BYTES
         for gpu in gpus
     )
+
+
+def resolve_host_mapped_weights(
+    mode: str,
+    *,
+    is_exl3: bool,
+    tiered_enabled: bool,
+    offload_only: bool,
+    is_low_vram_discrete: bool,
+    command: str | None = None,
+) -> bool:
+    """Resolve ``--host-mapped-weights {auto,on,off}`` identically in planning and preparation."""
+    if mode == "on":
+        return True
+    if mode == "off":
+        return False
+    if is_exl3:
+        return is_low_vram_discrete
+    if not tiered_enabled:
+        return False
+    if not offload_only and command == "export":
+        return False
+    return is_low_vram_discrete
 
 
 def tiered_model_tag(*, dim: int | None = None, checkpoint: Checkpoint | None = None) -> str:
@@ -358,8 +382,9 @@ class Mistral5Parameters(RecipeParameters):
         requires_speculation=True,
         default_label="full vocabulary",
         help=(
-            "restrict single-GPU MTP draft-head proposals to a deterministic Tekken BPE shortlist of TOKENS "
-            "entries (multiple of 128 in [128, 262144)); full-vocabulary target verification is unchanged"
+            "restrict single-GPU MTP draft-head proposals to a deterministic byte-complete Tekken BPE "
+            "shortlist of TOKENS entries (multiple of 128 in [1280, 262144)); full-vocabulary target "
+            "verification is unchanged"
         ),
         status_label=lambda v: f"draft vocab {v}" if v is not None else None,
     )
@@ -385,8 +410,9 @@ class Mistral5Parameters(RecipeParameters):
         flag="--host-mapped-weights",
         scope=ParameterScope.TARGET_WEIGHT,
         help=(
-            "place replicated input embeddings and 2D Pixtral vision weights in pinned host-mapped memory "
-            "('auto' enables host mapping on <=36 GiB discrete GPUs for EXL3 and tiered offload)"
+            "place replicated input embeddings, HF/EXL3 lm_head, and 2D Pixtral vision weights in pinned "
+            "host-mapped memory ('auto' enables host mapping on <=36 GiB discrete GPUs for EXL3 and "
+            "--offload-only tiered offload)"
         ),
         status_label=lambda v: None if v == "auto" else f"host-mapped weights ({v})",
     )
@@ -405,11 +431,11 @@ class Mistral5Parameters(RecipeParameters):
             raise ValueError("steering_sidecar must be None or a non-empty path string")
         if self.draft_vocab_size is not None and (
             type(self.draft_vocab_size) is not int
-            or not (128 <= self.draft_vocab_size < _VOCAB_SIZE)
+            or not (1280 <= self.draft_vocab_size < _VOCAB_SIZE)
             or self.draft_vocab_size % 128 != 0
         ):
             raise ValueError(
-                f"draft_vocab_size must be None or a multiple of 128 in [128, {_VOCAB_SIZE}), "
+                f"draft_vocab_size must be None or a multiple of 128 in [1280, {_VOCAB_SIZE}), "
                 f"got {self.draft_vocab_size!r}"
             )
 
@@ -417,11 +443,15 @@ class Mistral5Parameters(RecipeParameters):
         self, world_sizes: tuple[int, ...], context: ParameterContext
     ) -> tuple[int, ...]:
         sizes = super().filter_world_sizes(world_sizes, context)
+        if _is_flash_checkpoint(context.checkpoint) and not self.tiered_moe_offload.enabled:
+            is_sm103 = bool(context.gpus and all(gpu.capability == (10, 3) for gpu in context.gpus))
+            if not is_sm103:
+                sizes = tuple(size for size in sizes if size not in (1, 2))
         if self.draft_vocab_size is not None:
             sizes = tuple(size for size in sizes if size == 1)
         if _is_exl3_checkpoint(context.checkpoint):
             est = getattr(context.checkpoint, "exl3_estimate", None)
-            inter = _NANO_HIDDEN_SIZE if est is None else est.config.moe.expert_hidden_dim
+            inter = _NANO_EXPERT_HIDDEN_DIM if est is None else est.config.moe.expert_hidden_dim
             sizes = tuple(size for size in sizes if inter % (size * 128) == 0)
             if context.gpus:
                 eligible = tuple(gpu for gpu in context.gpus if gpu.capability != (10, 3))
@@ -433,18 +463,25 @@ class Mistral5Parameters(RecipeParameters):
                     sizes = tuple(size for size in sizes if size <= len(eligible))
         return sizes
 
-    def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
-        sizes = super().filter_world_sizes(world_sizes, context)
-        if _is_flash_checkpoint(context.checkpoint) and not self.tiered_moe_offload.enabled:
-            is_sm103 = bool(context.gpus and all(gpu.capability == (10, 3) for gpu in context.gpus))
-            if not is_sm103:
-                sizes = tuple(size for size in sizes if size not in (1, 2))
-        return sizes
+    @staticmethod
+    def _is_single_gpu_probe(gpus: Sequence[Any]) -> bool:
+        """Return whether ``gpus`` is Ignition auto-selection probing one device."""
+        return bool(gpus) and (
+            len(gpus) == 1
+            or (
+                all(hasattr(gpu, "index") for gpu in gpus)
+                and len({gpu.index for gpu in gpus}) == 1
+            )
+        )
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
         if _is_exl3_checkpoint(context.checkpoint):
-            if context.gpus and any(gpu.capability == (10, 3) for gpu in context.gpus):
+            if (
+                context.gpus
+                and any(gpu.capability == (10, 3) for gpu in context.gpus)
+                and not self._is_single_gpu_probe(context.gpus)
+            ):
                 raise UsageError(
                     "Mistral 5 EXL3 checkpoints are not supported on SM103; select SM120 or SM121 GPUs"
                 )
@@ -496,17 +533,14 @@ class Mistral5Parameters(RecipeParameters):
         return entries
 
     def uses_low_vram_host_mapped_weights(self, context: ParameterContext) -> bool:
-        if self.host_mapped_weights == "on":
-            return True
-        if self.host_mapped_weights == "off":
-            return False
-        if _is_exl3_checkpoint(context.checkpoint):
-            return _is_low_vram_discrete_gpus(context.gpus)
-        if not self.tiered_moe_offload.enabled:
-            return False
-        if not self.tiered_moe_offload.offload_only and getattr(context, "command", None) == "export":
-            return False
-        return _is_low_vram_discrete_gpus(context.gpus)
+        return resolve_host_mapped_weights(
+            self.host_mapped_weights,
+            is_exl3=_is_exl3_checkpoint(context.checkpoint),
+            tiered_enabled=self.tiered_moe_offload.enabled,
+            offload_only=self.tiered_moe_offload.offload_only,
+            is_low_vram_discrete=_is_low_vram_discrete_gpus(context.gpus),
+            command=getattr(context, "command", None),
+        )
 
     def adjust_headroom_bytes(self, headroom_bytes: int, context: ParameterContext) -> int:
         headroom_bytes = super().adjust_headroom_bytes(headroom_bytes, context)
@@ -664,6 +698,7 @@ def prepare(
         **prep_kwargs,
         devices=tuple(range(plan.world_size)) if ranks is None else (0,) * plan.world_size,
         hosts=None if ranks is None else ranks.hosts,
+        is_exl3=is_exl3,
     )
     if plan.world_size == 1:
         return prepare_model(snapshot, config, progress=progress, core_storage=core_storage)

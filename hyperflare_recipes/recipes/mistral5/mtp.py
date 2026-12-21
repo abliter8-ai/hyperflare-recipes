@@ -45,7 +45,7 @@ from b12x.preparation import PreparationSession, compile_only_launches
 
 from hyperflare_recipes.components.collectives import PreparedAllGather
 from hyperflare_recipes.components.embedding import PreparedEmbedding
-from hyperflare_recipes.components.dense_epilogues import uses_quantized_dense_activation
+from .wide_residual import mistral5_uses_quantized_dense_activation as uses_quantized_dense_activation
 from hyperflare_recipes.components.head_exchange import PreparedLseReduceScatter, pack_width
 from hyperflare_recipes.components.indexer import PreparedSparseIndexer
 from hyperflare_recipes.components.tiered_moe_offload import OffloadedLayerScales

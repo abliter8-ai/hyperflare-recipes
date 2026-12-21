@@ -25,7 +25,10 @@ from hyperflare_recipes.components.collectives import (
     one_shot_all_reduce_tokens,
     prepare_sampling_broadcast,
 )
-from hyperflare_recipes.components.dense_epilogues import uses_quantized_dense_activation
+from .wide_residual import (
+    is_sm121_device,
+    mistral5_uses_quantized_dense_activation as uses_quantized_dense_activation,
+)
 from hyperflare_recipes.components.head_exchange import create_head_exchange, pack_width
 from hyperflare_recipes.components.draft_sampling import PreparedDraftDistribution
 from hyperflare_recipes.components.grammar_delivery import (
@@ -372,6 +375,7 @@ class PreparationConfig(BasePreparationConfig):
     hosts: tuple[str, ...] | None = None
     pages: int | None = None
     minimum_pages: int | None = None
+    is_exl3: bool = False
 
     @property
     def native_dense_activations(self) -> bool:
@@ -408,6 +412,11 @@ class PreparationConfig(BasePreparationConfig):
             self.parameters.speculation is not None
             and self.parameters.speculation.adaptive
             and self.parameters.speculation.draft_tokens == 3
+            and (
+                self.tiered_moe_offload.enabled
+                or self.is_exl3
+                or any(is_sm121_device(torch.device("cuda", d)) for d in self.devices)
+            )
             and 3 not in base
         ):
             return tuple(sorted((*base, 3)))
@@ -2188,7 +2197,7 @@ def prepare_rank(
 
     cleanup = _RankCleanup(device)
     try:
-        from .recipe import tiered_model_tag
+        from .recipe import resolve_host_mapped_weights, tiered_model_tag
 
         is_low_vram_discrete = _is_low_vram_discrete_gpu(device)
         include_mtp_moe = bool(config.mtp and model_cfg.mtp is not None and model_cfg.mtp.is_moe)
@@ -2226,13 +2235,17 @@ def prepare_rank(
         cleanup.tiered = tiered
 
         host_mapped_mode = getattr(config.parameters, "host_mapped_weights", "auto")
-        use_host_mapped_weights = (
-            host_mapped_mode == "on"
-            or (
-                host_mapped_mode == "auto"
-                and (tiered.enabled or model_cfg.is_exl3)
-                and is_low_vram_discrete
-            )
+        if host_mapped_mode == "on" and core_storage is None:
+            raise RuntimeError(
+                "--host-mapped-weights on requires a CoreStorage host allocator during preparation"
+        )
+        use_host_mapped_weights = resolve_host_mapped_weights(
+            host_mapped_mode,
+            is_exl3=model_cfg.is_exl3,
+            tiered_enabled=tiered.enabled,
+            offload_only=config.tiered_moe_offload.offload_only,
+            is_low_vram_discrete=is_low_vram_discrete,
+            command="export" if core_storage is not None else None,
         )
         host_weight_allocator = (
             core_storage.host_allocate
@@ -2240,7 +2253,7 @@ def prepare_rank(
             else None
         )
 
-        outer_transient = None if model_cfg.is_exl3 else core_storage
+        outer_transient = None if model_cfg.is_hf_layout else core_storage
         with phase(progress, "Load model weights"), transient_storage_context(outer_transient):
             weights = Mistral5Weights.load(
                 manifest,

@@ -13,9 +13,9 @@ import triton
 import triton.language as tl
 from b12x.preparation import PreparationSession
 
-from hyperflare_recipes.components import side_streams, sm103_projection
+from hyperflare_recipes.components import side_streams
 from hyperflare_recipes.components.collectives import PreparedAllReduce, _collective_reserve_sms
-from hyperflare_recipes.components.dense_epilogues import uses_quantized_dense_activation
+from .wide_residual import mistral5_uses_quantized_dense_activation as uses_quantized_dense_activation
 from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.steering import LayerSteeringV2, project_subspace_steering
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
@@ -541,7 +541,7 @@ def _decoder_moe_reserve_sms(
     """Return SMs reserved from overlapped routed MoE for collectives and concurrent mixers."""
     if stream_overlap and mode != "prefill" and device.type == "cuda":
         props = torch.cuda.get_device_properties(device)
-        if (int(props.major), int(props.minor)) == (12, 1):
+        if (getattr(props, "major", None), getattr(props, "minor", None)) == (12, 1):
             return collective_sms
         sm_count = int(props.multi_processor_count)
         return max(collective_sms, max(4, sm_count // 4))

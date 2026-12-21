@@ -63,6 +63,14 @@ VISION_IMAGE_BREAK_TOKEN_ID = 12
 VISION_IMAGE_END_TOKEN_ID = 13
 
 
+def _resolve_vision_config_path(root: Path) -> Path | None:
+    for filename in ("params.json", "config.json"):
+        candidate = root / filename
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 @dataclass(frozen=True)
 class PixtralVisionSpec:
     """Geometry and operator parameters for the Pixtral vision tower and patch-merge adapter."""
@@ -154,10 +162,45 @@ class PixtralVisionSpec:
             return source
         if isinstance(source, (str, Path)):
             path = Path(source)
-            params_path = ((path / "params.json") if (path / "params.json").is_file() else (path / "config.json")) if path.is_dir() else path
+            if path.is_dir():
+                params_path = _resolve_vision_config_path(path)
+                if params_path is None:
+                    raise FileNotFoundError(f"Missing params.json or config.json in {path}")
+            else:
+                params_path = path
             raw = json.loads(params_path.read_text(encoding="utf-8"))
             return cls.from_config(raw, text_hidden_size=text_hidden_size, norm_eps=norm_eps)
         if isinstance(source, Mapping):
+            from .exl3 import is_hf_nemochonk_config, mistral5_config_dict_from_hf
+
+            if is_hf_nemochonk_config(source):
+                translated = mistral5_config_dict_from_hf(source)
+                if translated.get("vision_encoder") is not None:
+                    source = translated
+            elif "vision_encoder" not in source and isinstance(source.get("vision_config"), Mapping):
+                vc = dict(source["vision_config"])
+                tc = source["text_config"] if isinstance(source.get("text_config"), Mapping) else {}
+                proj_act = str(source.get("projector_hidden_act", vc.get("projector_hidden_act", "gelu_pytorch_tanh")))
+                if proj_act not in ("gelu_pytorch_tanh", "gelu"):
+                    raise ValueError(f"Unsupported NemoChonk projector_hidden_act: {proj_act!r}")
+                img_size = int(vc.get("image_size", VISION_MAX_IMAGE_SIZE))
+                source = {
+                    "dim": int(tc.get("hidden_size", source.get("hidden_size", VISION_OUT_HIDDEN_SIZE))),
+                    "norm_eps": float(tc.get("rms_norm_eps", source.get("rms_norm_eps", VISION_NORM_EPS))),
+                    "vision_encoder": {
+                        **vc,
+                        "image_size": img_size,
+                        "max_image_size": int(vc.get("max_image_size", img_size)),
+                        "mm_projector_id": str(source.get("mm_projector_id", vc.get("mm_projector_id", "patch_merge"))),
+                        "spatial_merge_size": int(source.get("spatial_merge_size", vc.get("spatial_merge_size", VISION_SPATIAL_MERGE_SIZE))),
+                        "add_pre_mm_projector_layer_norm": bool(source.get("add_pre_mm_projector_layer_norm", vc.get("add_pre_mm_projector_layer_norm", True))),
+                        "adapter_bias": bool(source.get("adapter_bias", vc.get("adapter_bias", False))),
+                        "projector_gelu_tanh_approximate": proj_act == "gelu_pytorch_tanh",
+                        "image_token_id": int(source.get("image_token_id", vc.get("image_token_id", VISION_IMAGE_TOKEN_ID))),
+                        "image_break_token_id": int(source.get("image_break_token_id", vc.get("image_break_token_id", VISION_IMAGE_BREAK_TOKEN_ID))),
+                        "image_end_token_id": int(source.get("image_end_token_id", vc.get("image_end_token_id", VISION_IMAGE_END_TOKEN_ID))),
+                    },
+                }
             if "vision_encoder" in source:
                 vision = source["vision_encoder"]
                 if not isinstance(vision, Mapping):
@@ -863,10 +906,8 @@ def load_vision_weights(
     from safetensors import safe_open
 
     root = Path(checkpoint_dir).expanduser().resolve()
-    if spec is None and (root / "params.json").is_file():
-        cfg = PixtralVisionSpec.from_config(root / "params.json")
-    else:
-        cfg = PixtralVisionSpec.from_config(spec)
+    cfg_path = _resolve_vision_config_path(root) if spec is None else None
+    cfg = PixtralVisionSpec.from_config(cfg_path if cfg_path is not None else spec)
     active_shard = _resolve_vision_shard(cfg, shard)
 
     shard_map = _resolve_vision_shard_map(root)
@@ -1357,10 +1398,8 @@ class ReferencePixtralVisionModel:
         from safetensors import safe_open
 
         root = Path(checkpoint_dir).expanduser().resolve()
-        if spec is None and (root / "params.json").is_file():
-            cfg = PixtralVisionSpec.from_config(root / "params.json")
-        else:
-            cfg = PixtralVisionSpec.from_config(spec)
+        cfg_path = _resolve_vision_config_path(root) if spec is None else None
+        cfg = PixtralVisionSpec.from_config(cfg_path if cfg_path is not None else spec)
         shard_map = _resolve_vision_shard_map(root)
         expected = _expected_vision_tensor_names(cfg)
         target_device = torch.device(device)

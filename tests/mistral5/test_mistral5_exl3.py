@@ -54,7 +54,7 @@ def _sample_hf_nemochonk_config(*, tiny: bool = False) -> dict:
     if tiny:
         pattern = "M-*E"
         text = {
-            "vocab_size": 256,
+            "vocab_size": 512,
             "hidden_size": 256,
             "intermediate_size": 256,
             "num_hidden_layers": 2,
@@ -433,6 +433,35 @@ def _write_tiny_hf_exl3_snapshot(root: Path, *, mixed_bits: tuple[int | float, .
         _make_exl3_tensors(f"{vl0}.feed_forward.w3", v.intermediate_size, v.hidden_size, 6, seed=322)
     )
 
+    from hyperflare_recipes.recipes.mistral5.tokenizer import _encode_token_bytes
+
+    num_special = 16
+    added_tokens = [
+        {"id": idx, "content": f"<SPECIAL_{idx}>", "special": True}
+        for idx in range(num_special)
+    ]
+    vocab: dict[str, int] = {}
+    for entry in added_tokens:
+        vocab[entry["content"]] = entry["id"]
+    for b in range(256):
+        vocab[_encode_token_bytes(bytes([b]))] = num_special + b
+    for extra in range(cfg.vocab_size - (num_special + 256)):
+        raw_b = (
+            f"tok{extra}".encode("ascii")
+            if extra % 2 == 0
+            else bytes([0xC3, 0x80 + (extra % 64)]) + f"{extra}".encode("ascii")
+        )
+        vocab[_encode_token_bytes(raw_b)] = num_special + 256 + extra
+    (root / "tokenizer.json").write_text(
+        json.dumps(
+            {
+                "version": "1.0",
+                "added_tokens": added_tokens,
+                "model": {"type": "BPE", "vocab": vocab, "merges": []},
+            }
+        ),
+        encoding="utf-8",
+    )
     save_file(tensors, str(root / "model.safetensors"))
     return root
 
@@ -464,6 +493,8 @@ def test_exl3_quantization_validation_fail_closed() -> None:
         validate_mistral5_exl3_quantization({**valid, "codebook": "mcg"})
     with pytest.raises(ValueError, match="out_scales"):
         validate_mistral5_exl3_quantization({**valid, "out_scales": "bogus"})
+    with pytest.raises(ValueError, match="out_scales"):
+        validate_mistral5_exl3_quantization({**valid, "out_scales": "always"})
     with pytest.raises(ValueError, match="mtp_bits"):
         validate_mistral5_exl3_quantization({**valid, "mtp_bits": 7})
 
@@ -531,17 +562,13 @@ def test_tiny_hf_exl3_inventory_and_bytes(tmp_path: Path) -> None:
         validate_checkpoint_inventory(bad_manifest)
 
 
-@pytest.mark.parametrize(
-    "staged_dir",
-    [
-        "/mnt/vault-hdd1/model-archive/staging/abliter8-ai__NemoChonk-Nano-95B-A7B-GSQ-RCO-EXL3-2.18bpw",
-        "/mnt/vault-hdd1/model-archive/staging/abliter8-ai__NemoChonk-Nano-95B-A7B-GSQ-RCO-EXL3-3.16bpw",
-    ],
-)
-def test_staged_nemochonk_exl3_checkpoints_if_present(staged_dir: str) -> None:
+def test_staged_nemochonk_exl3_checkpoints_if_present() -> None:
+    import os
+
+    staged_dir = os.environ.get("MISTRAL5_EXL3_SNAPSHOT_DIR", "").strip()
+    if not staged_dir or not Path(staged_dir).is_dir():
+        pytest.skip("Set MISTRAL5_EXL3_SNAPSHOT_DIR to run against a local full EXL3 snapshot")
     path = Path(staged_dir)
-    if not path.is_dir():
-        pytest.skip(f"Staged checkpoint not present at {staged_dir}")
     manifest = inspect_mistral5_checkpoint(path)
     counts = validate_checkpoint_inventory(manifest, include_mtp=True, include_vision=True)
     assert counts["total"] == len(manifest.tensors)
@@ -698,7 +725,7 @@ def test_sm121_moe_reserve_sms_and_adaptive_width3(monkeypatch: pytest.MonkeyPat
     from hyperflare_recipes.recipes.mistral5.bootstrap import PreparationConfig
     from hyperflare_recipes.recipes.mistral5.decoder import _decoder_moe_reserve_sms
 
-    cfg_d3 = PreparationConfig(parameters=RECIPE.parameters, devices=(0,))
+    cfg_d3 = PreparationConfig(parameters=RECIPE.parameters, devices=(0,), is_exl3=True)
     assert cfg_d3.speculative_widths == (1, 2, 3, 4)
 
     monkeypatch.setattr(
@@ -778,13 +805,18 @@ def test_draft_vocab_size_shortlist_and_weight_budget(tmp_path: Path) -> None:
         RECIPE.parameters,
         draft_quantization=replace(RECIPE.parameters.draft_quantization, draft_head_quantization="nvfp4"),
     )
-    p_short = replace(p_full, draft_vocab_size=128)
+    p_short = replace(p_full, draft_vocab_size=65536)
     assert p_short.filter_world_sizes((1, 2, 4), ParameterContext(checkpoint=ckpt)) == (1,)
     with pytest.raises(UsageError, match="TP1"):
         p_short.validate(ParameterContext(checkpoint=ckpt, world_size=2))
 
-    b_full = RECIPE.weights_bytes(ckpt, 1, p_full)
-    b_short = RECIPE.weights_bytes(ckpt, 1, p_short)
+    full_meta_dir = tmp_path / "full_nano_meta"
+    full_meta_dir.mkdir(parents=True, exist_ok=True)
+    (full_meta_dir / "config.json").write_text(json.dumps(_sample_hf_nemochonk_config(tiny=False)), encoding="utf-8")
+    full_ckpt = RECIPE.inspect_replacement(full_meta_dir, RECIPE.checkpoints[0])
+    assert full_ckpt is not None
+    b_full = RECIPE.weights_bytes(full_ckpt, 1, p_full)
+    b_short = RECIPE.weights_bytes(full_ckpt, 1, p_short)
     assert b_short < b_full
 
 
@@ -803,28 +835,33 @@ def test_gpu_hf_exl3_mtp_draft_vocab_shortlist_projection_and_scatter(tmp_path: 
 
     snap = _write_tiny_hf_exl3_snapshot(tmp_path / "gpu_tiny_shortlist", mixed_bits=(2, 2.5, 3))
     manifest = inspect_mistral5_checkpoint(snap)
-    # _write_tiny_hf_exl3_snapshot uses vocab_size=256; shortlist to 128
-    assert manifest.config.vocab_size == 256
+    from ignition.preparation.tensor_metadata import NumericStorage
+
+    assert manifest.config.vocab_size == 512
     device = torch.device("cuda", 0)
-    weights = Mistral5Weights.load(
-        manifest,
-        device,
-        shard=TensorParallelShard(0, 1),
-        include_mtp=True,
-        draft_head_quantization="nvfp4",
-        draft_vocab_size=128,
-        gdp_quantization="mxfp8",
-    )
+    with NumericStorage() as numeric_reg:
+        weights = Mistral5Weights.load(
+            manifest,
+            device,
+            shard=TensorParallelShard(0, 1),
+            include_mtp=True,
+            draft_head_quantization="nvfp4",
+            draft_vocab_size=384,
+            gdp_quantization="mxfp8",
+        )
+        numeric_ranges = numeric_reg.ranges()
     assert weights.mtp is not None
     assert weights.mtp.draft_vocab_ids is not None
+    ids_ptr = weights.mtp.draft_vocab_ids.data_ptr()
+    assert any(start <= ids_ptr < end for start, end in numeric_ranges)
     assert weights.mtp.draft_head is not None
-    assert tuple(weights.mtp.draft_vocab_ids.shape) == (128,)
-    assert _lm_head_out_features(weights.mtp.draft_head) == 128
+    assert tuple(weights.mtp.draft_vocab_ids.shape) == (384,)
+    assert _lm_head_out_features(weights.mtp.draft_head) == 384
 
     rows = 2
     hidden = torch.randn((rows, manifest.config.dim), dtype=torch.bfloat16, device=device)
-    short_logits = torch.zeros((rows, 128), dtype=torch.float32, device=device)
-    rounded = torch.zeros((rows, 128), dtype=torch.bfloat16, device=device)
+    short_logits = torch.zeros((rows, 384), dtype=torch.float32, device=device)
+    rounded = torch.zeros((rows, 384), dtype=torch.bfloat16, device=device)
     full_logits = torch.zeros((rows, manifest.config.vocab_size), dtype=torch.float32, device=device)
     arena = ScratchArena(device, overlap=False)
     with PreparationSession(device=device) as session:
@@ -843,9 +880,247 @@ def test_gpu_hf_exl3_mtp_draft_vocab_shortlist_projection_and_scatter(tmp_path: 
     full_logits.fill_(-1.0e9)
     full_logits.index_copy_(1, weights.mtp.draft_vocab_ids, short_logits)
     torch.cuda.synchronize()
-    assert torch.equal(full_logits[:, :128], short_logits)
-    assert torch.all(full_logits[:, 128:] == -1.0e9)
+    assert torch.equal(full_logits.index_select(1, weights.mtp.draft_vocab_ids), short_logits)
+    excluded = sorted(set(range(manifest.config.vocab_size)) - set(weights.mtp.draft_vocab_ids.cpu().tolist()))
+    assert len(excluded) == 128
+    assert torch.all(full_logits[:, excluded] == -1.0e9)
     picked = torch.argmax(full_logits, dim=-1).cpu().tolist()
     allowed = set(weights.mtp.draft_vocab_ids.cpu().tolist())
     assert all(tok_id in allowed for tok_id in picked)
     _ = replace
+
+
+def test_cpu_metadata_only_inspect_replacement_and_world_sizes(tmp_path: Path) -> None:
+    """Remote metadata-only EXL3 directory (config.json without local safetensors) plans cleanly."""
+    meta_dir = tmp_path / "remote_meta_only"
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    raw = _sample_hf_nemochonk_config(tiny=False)
+    (meta_dir / "config.json").write_text(json.dumps(raw), encoding="utf-8")
+
+    assert RECIPE.inspect_replacement is not None
+    ckpt = RECIPE.inspect_replacement(meta_dir, RECIPE.checkpoints[0])
+    assert isinstance(ckpt, Mistral5Exl3Checkpoint)
+    assert ckpt.exl3_estimate is not None
+    tp1_bytes = ckpt.exl3_estimate.rank_weights_bytes(1, include_mtp=True, gdp_quantization="mxfp8")
+    tp2_bytes = ckpt.exl3_estimate.rank_weights_bytes(2, include_mtp=True, gdp_quantization="mxfp8")
+    assert 0 < tp2_bytes < tp1_bytes
+
+    params: Mistral5Parameters = RECIPE.parameters
+    # Fallback when exl3_estimate is None uses Nano expert_hidden_dim=4096 (admitting TP8: 4096 % 1024 == 0).
+    ckpt_no_est = replace(ckpt, exl3_estimate=None)
+    ctx_no_est = ParameterContext(recipe=RECIPE, checkpoint=ckpt_no_est, root=params, defaults=params)
+    assert 8 in params.filter_world_sizes((1, 2, 4, 8), ctx_no_est)
+
+    # Single-GPU SM103 auto-selection probe passes validate() and is disqualified by adjust_headroom_bytes.
+    sm103_probe = SimpleNamespace(
+        index=0, capability=(10, 3), total_bytes=96 << 30, free_bytes=96 << 30, integrated=False
+    )
+    ctx_probe = ParameterContext(
+        recipe=RECIPE,
+        checkpoint=ckpt,
+        root=params,
+        defaults=params,
+        gpus=(sm103_probe, sm103_probe),
+        world_size=2,
+    )
+    params.validate(ctx_probe)
+    assert params.adjust_headroom_bytes(1 << 30, ctx_probe) > sm103_probe.free_bytes
+
+
+def test_cpu_pixtral_vision_spec_from_hf_config_nano_and_flash(tmp_path: Path) -> None:
+    """PixtralVisionSpec.from_config parses nested HF vision_config/text_config and projector_hidden_act."""
+    flash_raw = _sample_hf_nemochonk_config(tiny=False)
+    flash_raw["hidden_size"] = 5632
+    flash_raw["text_config"]["hidden_size"] = 5632
+    flash_raw["text_config"]["rms_norm_eps"] = 1e-6
+    flash_raw["vision_config"]["hidden_size"] = 1792
+    flash_raw["vision_config"]["num_hidden_layers"] = 24
+    flash_raw["projector_hidden_act"] = "gelu"
+
+    hf_dir = tmp_path / "hf_vision_only"
+    hf_dir.mkdir(parents=True, exist_ok=True)
+    (hf_dir / "config.json").write_text(json.dumps(flash_raw), encoding="utf-8")
+
+    spec = PixtralVisionSpec.from_config(hf_dir)
+    assert spec.text_hidden_size == 5632
+    assert spec.norm_eps == pytest.approx(1e-6)
+    assert spec.hidden_size == 1792
+    assert spec.num_hidden_layers == 24
+    assert spec.projector_gelu_tanh_approximate is False
+
+
+def test_cpu_draft_vocab_shortlist_tekken_vs_tokenizer_json_parity_and_byte_completeness(
+    tmp_path: Path,
+) -> None:
+    import base64
+    from hyperflare_recipes.recipes.mistral5.tokenizer import (
+        build_draft_vocab_shortlist,
+        convert_with_config,
+    )
+
+    num_special = 16
+    vocab_size = 640
+    specials = [
+        {"rank": i, "token_str": f"<SP_{i}>", "is_control": True}
+        for i in range(num_special)
+    ]
+    vocab_entries = []
+    for r in range(vocab_size - num_special):
+        if r < 256:
+            tb = bytes([r])
+        elif r % 2 == 0:
+            tb = f"ascii_{r}".encode("ascii")
+        else:
+            tb = bytes([0xC3, 0x80 + (r % 64)]) + f"u_{r}".encode("ascii")
+        vocab_entries.append(
+            {"rank": r, "token_bytes": base64.b64encode(tb).decode("ascii")}
+        )
+
+    tekken_dir = tmp_path / "with_tekken"
+    tekken_dir.mkdir()
+    (tekken_dir / "tekken.json").write_text(
+        json.dumps(
+            {
+                "config": {
+                    "pattern": r".+",
+                    "default_vocab_size": vocab_size,
+                    "default_num_special_tokens": num_special,
+                    "version": "v15",
+                },
+                "special_tokens": specials,
+                "vocab": vocab_entries,
+            }
+        ),
+        encoding="utf-8",
+    )
+    tok, _ = convert_with_config(tekken_dir)
+    hf_only_dir = tmp_path / "hf_tokenizer_only"
+    hf_only_dir.mkdir()
+    tok.save(str(hf_only_dir / "tokenizer.json"))
+
+    from_tekken = build_draft_vocab_shortlist(tekken_dir, 384, full_vocab_size=vocab_size)
+    from_hf = build_draft_vocab_shortlist(hf_only_dir, 384, full_vocab_size=vocab_size)
+    assert from_hf == from_tekken
+    # Byte completeness: all specials (0..15) + all 256 byte tokens (16..271) must be present.
+    assert set(range(num_special + 256)).issubset(from_hf)
+
+    with pytest.raises(ValueError, match="preserve all"):
+        build_draft_vocab_shortlist(hf_only_dir, 256, full_vocab_size=vocab_size)
+    with pytest.raises(FileNotFoundError):
+        build_draft_vocab_shortlist(tmp_path / "empty_dir", 384, full_vocab_size=vocab_size)
+
+    with pytest.raises(ValueError, match="1280"):
+        Mistral5Parameters(draft_vocab_size=1024)
+
+
+def test_cpu_host_mapped_weights_policy_unification() -> None:
+    from hyperflare_recipes.recipes.mistral5.recipe import resolve_host_mapped_weights
+
+    assert resolve_host_mapped_weights(
+        "auto",
+        is_exl3=False,
+        tiered_enabled=True,
+        offload_only=False,
+        is_low_vram_discrete=True,
+        command="export",
+    ) is False
+    assert resolve_host_mapped_weights(
+        "auto",
+        is_exl3=False,
+        tiered_enabled=True,
+        offload_only=True,
+        is_low_vram_discrete=True,
+        command="export",
+    ) is True
+    assert resolve_host_mapped_weights(
+        "auto",
+        is_exl3=True,
+        tiered_enabled=False,
+        offload_only=False,
+        is_low_vram_discrete=True,
+        command="export",
+    ) is True
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for EXL3 GPU loader test")
+def test_gpu_dense_exl3_to_mxfp8_parity_and_mapped_host_bytes(tmp_path: Path) -> None:
+    import torch.nn.functional as F
+    from ignition.preparation import provenance
+
+    cap = torch.cuda.get_device_capability(0)
+    if cap[0] != 12:
+        pytest.skip(f"b12x SM120/SM121 required, got SM{cap[0]}{cap[1]}")
+
+    snap = _write_tiny_hf_exl3_snapshot(tmp_path / "gpu_tiny_host_and_mxfp8")
+    manifest = inspect_mistral5_checkpoint(snap)
+    device = torch.device("cuda", 0)
+
+    allocated_regions: list[tuple[str, int]] = []
+
+    def _fake_host_alloc(name: str, shape: tuple[int, ...], dtype: torch.dtype):
+        host_t = torch.empty(shape, dtype=dtype, device="cpu", pin_memory=True)
+        dev_t = torch.empty(shape, dtype=dtype, device=device)
+
+        class _Reg:
+            def __init__(self) -> None:
+                self.nbytes = host_t.numel() * host_t.element_size()
+
+            @property
+            def host_view(self) -> torch.Tensor:
+                return dev_t
+
+            @property
+            def device_view(self) -> torch.Tensor:
+                return dev_t
+
+        reg = _Reg()
+        allocated_regions.append((name, reg.nbytes))
+        return reg
+
+    weights = Mistral5Weights.load(
+        manifest,
+        device,
+        shard=TensorParallelShard(0, 1),
+        include_mtp=False,
+        gdp_quantization="mxfp8",
+        host_allocator=_fake_host_alloc,
+    )
+    expected_host_bytes = 2 * manifest.config.vocab_size * manifest.config.dim * 2
+    assert weights.mapped_host_bytes == expected_host_bytes
+    assert sum(nb for _, nb in allocated_regions) == expected_host_bytes
+    head_prov = provenance.lookup(weights.lm_head)
+    assert head_prov is not None
+    assert {s["tensor"] for s in head_prov["sources"]} == {
+        "lm_head.trellis",
+        "lm_head.suh",
+        "lm_head.svh",
+        "lm_head.mul1",
+    }
+
+    # Verify dense EXL3 -> MXFP8 numerical parity on Block 0 dense FFN w1.
+    from safetensors import safe_open
+
+    with safe_open(str(snap / "model.safetensors"), framework="pt", device="cuda:0") as fh:
+        p = "model.language_model.layers.0.ffn.w1"
+        ref_w1 = dequantize_mul1_linear(
+            fh.get_tensor(f"{p}.trellis"),
+            fh.get_tensor(f"{p}.suh"),
+            fh.get_tensor(f"{p}.svh"),
+            mul1=fh.get_tensor(f"{p}.mul1"),
+            name=p,
+            out_dtype=torch.float32,
+        )
+    mx_w1 = weights.blocks[0].ffn.w1.weight
+    vals_f32 = mx_w1.values.to(torch.float32)
+    scales_u8 = mx_w1.scale_rows.view(torch.uint8)
+    assert scales_u8 is not None
+    scales_f32 = torch.ldexp(
+        torch.ones_like(scales_u8, dtype=torch.float32),
+        scales_u8.to(torch.int32) - 127,
+    )
+    recon = (
+        vals_f32.reshape(ref_w1.shape[0], ref_w1.shape[1] // 32, 32)
+        * scales_f32.unsqueeze(-1)
+    ).reshape_as(ref_w1)
+    cos = F.cosine_similarity(recon.reshape(1, -1), ref_w1.reshape(1, -1)).item()
+    assert cos > 0.995, f"dense EXL3->MXFP8 cosine similarity {cos} below 0.995"

@@ -444,6 +444,7 @@ def _attach_mtp_draft_head(
     short_ids = persistent_copy(
         torch.tensor(short_list, dtype=torch.int64, device=lm_head.device).contiguous()
     )
+    record_numeric_tensor(short_ids)
     sliced_head = lm_head.index_select(0, short_ids)
     if draft_head_quantization is not None:
         draft_head = _quantize_draft_head(
