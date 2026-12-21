@@ -2118,6 +2118,7 @@ def _preparation_identities(
     *,
     steering_sidecar_sha256: str | None = None,
     tiered_identity: dict[str, str] | None = None,
+    host_mapped_weights: bool = False,
 ) -> tuple[str, dict[str, object], str]:
     """Build tuning identity, compiled-forward namespace, and server config identity."""
     tuning_payload: dict[str, object] = {
@@ -2140,9 +2141,8 @@ def _preparation_identities(
         forward_namespace["gdp_quantization"] = config.gdp_quantization
     if steering_sidecar_sha256 is not None:
         forward_namespace["steering_sidecar_sha256"] = steering_sidecar_sha256
-    host_mapped_mode = getattr(config.parameters, "host_mapped_weights", "auto")
-    if host_mapped_mode != "auto":
-        forward_namespace["host_mapped_weights"] = host_mapped_mode
+    if host_mapped_weights:
+        forward_namespace["host_mapped_weights"] = True
     if tiered_identity:
         forward_namespace.update(tiered_identity)
     tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
@@ -2235,23 +2235,21 @@ def prepare_rank(
         cleanup.tiered = tiered
 
         host_mapped_mode = getattr(config.parameters, "host_mapped_weights", "auto")
-        if host_mapped_mode == "on" and core_storage is None:
-            raise RuntimeError(
-                "--host-mapped-weights on requires a CoreStorage host allocator during preparation"
-        )
         use_host_mapped_weights = resolve_host_mapped_weights(
             host_mapped_mode,
             is_exl3=model_cfg.is_exl3,
             tiered_enabled=tiered.enabled,
             offload_only=config.tiered_moe_offload.offload_only,
             is_low_vram_discrete=is_low_vram_discrete,
-            command="export" if core_storage is not None else None,
+            shares_resident_slabs=tiered.shares_resident_slabs,
         )
-        host_weight_allocator = (
-            core_storage.host_allocate
-            if (core_storage is not None and use_host_mapped_weights)
-            else None
-        )
+        if use_host_mapped_weights and core_storage is None:
+            raise RuntimeError(
+                f"--host-mapped-weights {host_mapped_mode} resolved to host-mapped placement, "
+                "which requires a CoreStorage host allocator during preparation; "
+                "pass --host-mapped-weights off when running without CoreStorage"
+            )
+        host_weight_allocator = core_storage.host_allocate if use_host_mapped_weights else None
 
         outer_transient = None if model_cfg.is_hf_layout else core_storage
         with phase(progress, "Load model weights"), transient_storage_context(outer_transient):
@@ -2484,6 +2482,7 @@ def _prepare_rank_body(
             shard.world_size,
             steering_sidecar_sha256=None if weights.steering is None else weights.steering.sha256.hex(),
             tiered_identity=tiered.identity_fields(),
+            host_mapped_weights=(host_weight_allocator is not None),
         )
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers,

@@ -1614,7 +1614,7 @@ class _MTPLane(_MTPCacheWriteLane):
         # Optional FP32 lm_head projection (decode lane always prepares it when lm_head is given).
         self.logits_rounded: torch.Tensor | None = None
         self.short_logits: torch.Tensor | None = None
-        self.draft_vocab_ids: torch.Tensor | None = weights.draft_vocab_ids
+        self.draft_vocab_ids: torch.Tensor | None = getattr(weights, "draft_vocab_ids", None)
         if lm_head is not None:
             head_vocab = _lm_head_out_features(lm_head)
             logits_dtype = torch.float32 if config.unemb_logits_in_fp32 else torch.bfloat16

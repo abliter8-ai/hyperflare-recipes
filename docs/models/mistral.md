@@ -14,7 +14,11 @@
     replicated front-end/adapter plus 3.05 GiB / world_size TP-sharded 30-layer
     tower); 6.07 GiB draft weights; declared TP1/TP2 with tiered MoE offload or
     on SM103, TP4, or TP8).
-  Both variants share a 1,048,576-token context, 64-token logical pages on TP1
+  Aliases `nemochonk-nano` and `nemochonk-flash` declare architecture
+  `NemoChonkForConditionalGeneration` (matching Hugging Face and EXL3
+  `config.json` snapshots), while `mistral5` and `mistral5-flash` declare
+  `Mistral5ForConditionalGeneration` (matching consolidated snapshots). Both
+  variants share a 1,048,576-token context, 64-token logical pages on TP1
   (`128` on TP2 / `256` on TP4 / `512` on TP8 with DCP), and
   `SamplingDefaults(temperature=1.0, top_p=1.0, top_k=-1, min_p=0.005)`
   verified from their model cards. Default preparation targets concurrency 8
@@ -46,9 +50,10 @@
   A 3-stream static-logit wide residual connects sublayers. Target Sparse MQA KV
   caches use FP8 E4M3 with block-128 scales and planar FP8 DSA index keys.
   Output logits accumulate in FP32 (`unemb_logits_in_fp32=true`). In default
-  `auto` activation mode on SM120, dense MXFP8 projections across the backbone
-  and MTP drafter use A16 kernels below 29 tokens and quantized MXFP8
-  activations at or above 29 tokens (or for all batch sizes when
+  `auto` activation mode, dense MXFP8 projections across the backbone and MTP
+  drafter use A16 kernels below 29 tokens on SM120 (below 10 tokens on SM121)
+  and quantized MXFP8 activations at or above 29 tokens on SM120 (at or above
+  10 tokens on SM121, or for all batch sizes when
   `--native-dense-activations` is passed); wide-residual FFN transitions omit
   redundant BF16 normalized writes whenever fused MXFP8 activations are emitted,
   while Sparse MQA transitions retain BF16 inputs for the DSA indexer. Passing
@@ -58,20 +63,21 @@
   rejected at TP8 where per-rank `wo` columns are not 128-aligned), keeping
   `w_decay_beta`,
   `conv1d`, `A_log`, `dt_bias`, and `o_norm` in native BF16/FP32, using the same
-  29-token `auto` A16/quantized cutoff and fusing `PreparedGatedRMSNorm` into
+  29-token (SM120) / 10-token (SM121) `auto` A16/quantized cutoff and fusing
+  `PreparedGatedRMSNorm` into
   MXFP8 `wo` without storing BF16 gated intermediates when fused MXFP8
   activations are active.
 - **Stream overlap and collectives:** By default (`stream_overlap=true`),
   multi-rank (`TP > 1`) Shortcut MoE blocks launch routed experts on a
   dedicated side stream concurrently with the paired mixer and shared-expert TP
   all-reduces, reserving collective SMs (and at least `max(4, sm_count // 4)`
-  SMs during decode/verify) and registering each concurrent collective/expert
-  pair with the shared MoE workspace. On `TP1`, prefill and tiny-batch
-  speculative verify (`batch * width < 16`) serialize routed experts on the
-  main stream (avoiding CTA/L2 contention and a prefill-sized MoE workspace),
-  while decode and larger verify batches (`batch * width >= 16`) retain
-  side-stream overlap with `max(4, sm_count // 4)` SMs reserved for the paired
-  mixer. During prefill (`tokens >= 256`), Sparse MQA overlaps KV cache writes
+  SMs during decode/verify on SM120, or `collective_sms` alone on SM121) and
+  registering each concurrent collective/expert pair with the shared MoE
+  workspace. On `TP1`, prefill and tiny-batch speculative verify
+  (`batch * width < 16`) serialize routed experts on the main stream (avoiding
+  CTA/L2 contention and a prefill-sized MoE workspace), while decode and larger
+  verify batches (`batch * width >= 16`) retain side-stream overlap with
+  `max(4, sm_count // 4)` SMs reserved on SM120 and `0` SMs reserved on SM121. During prefill (`tokens >= 256`), Sparse MQA overlaps KV cache writes
   and query packing on a dedicated `"mistral5-mqa-kv"` side stream with the DSA
   indexer. Pass `--no-stream-overlap` to serialize routed experts on the main
   stream everywhere. On single-host tensor-parallel topologies, prefill
@@ -186,8 +192,10 @@
   is qualified on single-host SM120 at TP1 and TP2 (1x and 2x RTX PRO 5000
   72GB Blackwell with Pixtral vision, resident MTP, and 1,052,672-token KV
   cache). Nano TP4, Nano TP2 offload, Flash TP8, cross-node RoCE TP, and
-  SM103/SM121 resident and offload execution are declared but unqualified
-  (tracked in [`docs/TODO.txt`](../TODO.txt)).
+  native MXFP4 SM103/SM121 resident and offload execution remain declared but
+  unqualified (tracked in [`docs/TODO.txt`](../TODO.txt); EXL3 `mul1` SM121 TP1
+  and Dual-Spark RoCE TP2 were exercised with `flashinfer#644` and
+  `hyperflare-inference#1302`).
 
 ## Runtime steering
 

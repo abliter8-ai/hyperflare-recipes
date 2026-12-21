@@ -38,7 +38,6 @@ from hyperflare_recipes.components.weights import (
     DirectWeightLoader,
     _aligned_range,
     prepare_experts_weights,
-    quantize_bf16_linear_as_mxfp8,
 )
 from hyperflare_recipes.parameters import mxfp8_packed_bytes
 
@@ -734,11 +733,16 @@ def estimate_mistral5_exl3_bytes(
     tensors, all_shards_local = _read_manifest_headers(snapshot_path)
     moe = config.moe
 
-    avg_bpw = 3.0
+    avg_bpw: float | None = None
     for rate_field in ("avg_bits", "bpw", "bits"):
         if quant.get(rate_field) is not None:
             avg_bpw = _validate_finite_bpw(quant[rate_field], field_name=rate_field)
             break
+    if avg_bpw is None and not all_shards_local:
+        raise CheckpointError(
+            "Mistral 5 EXL3 metadata-only estimation requires quantization_config "
+            "to specify avg_bits, bpw, or bits when safetensors shards are not local"
+        )
     fallback_layer = _ExpertLayerEstimate(
         num_experts=moe.num_experts,
         latent_dim=moe.expert_latent_dim,
@@ -747,7 +751,7 @@ def estimate_mistral5_exl3_bytes(
         resolved_tiers=None,
         w1_tier_counts=(),
         w2_tier_counts=(),
-        estimated_avg_bpw=avg_bpw,
+        estimated_avg_bpw=3.0 if avg_bpw is None else avg_bpw,
     )
 
     backbone_experts: list[_ExpertLayerEstimate] = []
@@ -1862,8 +1866,6 @@ def load_hf_routed_exl3_experts(
                 codes[:, byte_cursor : byte_cursor + sb2].copy_(w2_slot.cpu())
                 byte_cursor += sb2
             del w1_bufs, w2_bufs, sent_buf
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
 
         if is_uniform:
             only_bits = unique_bits[0]
@@ -1945,8 +1947,6 @@ def load_hf_routed_exl3_experts(
             allocate=None if temporary else persistent_empty,
         )
         del codes, input_scales, intermediate_scales, output_scales
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
 
     rep = getattr(getattr(prepared, "_impl", prepared), "representation", None)
     rep_val = None if rep is None else getattr(rep, "value", None)
@@ -2161,15 +2161,18 @@ class Mistral5HfExl3WeightLoader(DirectWeightLoader):
         if self.host_allocator is not None:
             from ignition.preparation import provenance
 
-            raw = self.load_bf16_linear(
-                "lm_head",
-                rows=rows,
-                temporary=True,
-                expected_shape=(self.config.vocab_size, self.config.dim),
-            )
-            region = self.host_allocator("lm_head.weight", tuple(raw.shape), torch.bfloat16)
-            region.host_view.copy_(raw)
-            del raw
+            r0, r1 = rows
+            region = self.host_allocator("lm_head.weight", (r1 - r0, self.config.dim), torch.bfloat16)
+            for c0 in range(r0, r1, _DEFAULT_CHUNK_N):
+                c1 = min(c0 + _DEFAULT_CHUNK_N, r1)
+                chunk = self.load_bf16_linear(
+                    "lm_head",
+                    rows=(c0, c1),
+                    temporary=True,
+                    expected_shape=(self.config.vocab_size, self.config.dim),
+                )
+                region.host_view[c0 - r0 : c1 - r0].copy_(chunk)
+                del chunk
             dest = region.device_view
             record_numeric_tensor(dest)
             if "lm_head.weight" in self.manifest.tensors:
@@ -2257,26 +2260,16 @@ class Mistral5HfExl3WeightLoader(DirectWeightLoader):
             (gdp.output_dim, dim),
         )
         if quantize_mxfp8:
-            wqkv_bf16 = self.load_bf16_linear_group(
+            wqkv_gate: MXFP8LinearWeight | torch.Tensor = self.load_mxfp8_linear_group(
                 qkv_prefixes,
                 row_ranges=(q_range, k_range, v_range, o_range),
-                temporary=True,
                 expected_shapes=qkv_shapes,
             )
-            wqkv_gate: MXFP8LinearWeight | torch.Tensor = quantize_bf16_linear_as_mxfp8(
-                wqkv_bf16, allocate=persistent_empty, rows_per_chunk=1024
-            )
-            del wqkv_bf16
-            wo_bf16 = self.load_bf16_linear(
+            wo: MXFP8LinearWeight | torch.Tensor = self.load_mxfp8_linear(
                 f"{mixer_prefix}.o_proj",
                 columns=o_range,
-                temporary=True,
                 expected_shape=(dim, gdp.output_dim),
             )
-            wo: MXFP8LinearWeight | torch.Tensor = quantize_bf16_linear_as_mxfp8(
-                wo_bf16, allocate=persistent_empty, rows_per_chunk=1024
-            )
-            del wo_bf16
         else:
             wqkv_gate = self.load_bf16_linear_group(
                 qkv_prefixes,

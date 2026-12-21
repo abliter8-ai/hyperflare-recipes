@@ -1022,7 +1022,7 @@ def test_cpu_host_mapped_weights_policy_unification() -> None:
         tiered_enabled=True,
         offload_only=False,
         is_low_vram_discrete=True,
-        command="export",
+        shares_resident_slabs=True,
     ) is False
     assert resolve_host_mapped_weights(
         "auto",
@@ -1030,7 +1030,7 @@ def test_cpu_host_mapped_weights_policy_unification() -> None:
         tiered_enabled=True,
         offload_only=True,
         is_low_vram_discrete=True,
-        command="export",
+        shares_resident_slabs=True,
     ) is True
     assert resolve_host_mapped_weights(
         "auto",
@@ -1038,7 +1038,7 @@ def test_cpu_host_mapped_weights_policy_unification() -> None:
         tiered_enabled=False,
         offload_only=False,
         is_low_vram_discrete=True,
-        command="export",
+        shares_resident_slabs=True,
     ) is True
 
 
@@ -1124,3 +1124,121 @@ def test_gpu_dense_exl3_to_mxfp8_parity_and_mapped_host_bytes(tmp_path: Path) ->
     ).reshape_as(ref_w1)
     cos = F.cosine_similarity(recon.reshape(1, -1), ref_w1.reshape(1, -1)).item()
     assert cos > 0.995, f"dense EXL3->MXFP8 cosine similarity {cos} below 0.995"
+
+
+def test_cpu_flash_exl3_served_name_remote_bitrate_and_hf_vision_loaders(tmp_path: Path) -> None:
+    from safetensors.torch import save_file
+    from ignition.preparation.checkpoint import CheckpointError
+    from hyperflare_recipes.components.exl3_mul1 import EXL3_MUL1_SENTINEL
+    from hyperflare_recipes.recipes.mistral5.bootstrap import PreparationConfig, _preparation_identities
+    from hyperflare_recipes.recipes.mistral5.recipe import (
+        RECIPE,
+        _FLASH_HIDDEN_SIZE,
+        _FLASH_SERVED_NAME,
+        _gdp_mxfp8_dimensions,
+    )
+    from hyperflare_recipes.recipes.mistral5.vision import (
+        PixtralVisionSpec,
+        ReferencePixtralVisionModel,
+        load_vision_weights,
+    )
+
+    # 1. Missing remote bitrate fails closed with CheckpointError.
+    import copy
+
+    tmpl_dir = _write_tiny_hf_exl3_snapshot(tmp_path / "cfg_tmpl")
+    tmpl_cfg = json.loads((tmpl_dir / "config.json").read_text(encoding="utf-8"))
+
+    no_rate_dir = tmp_path / "remote_no_rate"
+    no_rate_dir.mkdir()
+    no_rate_cfg = copy.deepcopy(tmpl_cfg)
+    no_rate_cfg["quantization_config"] = {"quant_method": "exl3", "version": "0.1.3", "codebook": "mul1"}
+    (no_rate_dir / "config.json").write_text(json.dumps(no_rate_cfg), encoding="utf-8")
+    nano_base = next(c for c in RECIPE.checkpoints if c.alias == "nemochonk-nano")
+    with pytest.raises(CheckpointError, match="avg_bits, bpw, or bits"):
+        RECIPE.inspect_replacement(no_rate_dir, nano_base)
+
+    # 2. Flash EXL3 replacement gets _FLASH_SERVED_NAME and Flash GDP dimensions.
+    flash_meta_dir = tmp_path / "remote_flash_exl3"
+    flash_meta_dir.mkdir()
+    flash_cfg = copy.deepcopy(tmpl_cfg)
+    flash_cfg["quantization_config"] = {
+        "quant_method": "exl3",
+        "version": "0.1.3",
+        "codebook": "mul1",
+        "bpw": 2.5,
+    }
+    flash_cfg["text_config"]["hidden_size"] = _FLASH_HIDDEN_SIZE
+    (flash_meta_dir / "config.json").write_text(json.dumps(flash_cfg), encoding="utf-8")
+    flash_rep = RECIPE.inspect_replacement(flash_meta_dir, nano_base)
+    assert flash_rep is not None
+    assert flash_rep.served_model_name == _FLASH_SERVED_NAME
+    assert _gdp_mxfp8_dimensions(flash_rep)[0] == _FLASH_HIDDEN_SIZE
+
+    # 3. _preparation_identities keys on resolved host_mapped_weights boolean.
+    cfg_a = PreparationConfig(devices=(0,))
+    _, ns_false, id_false = _preparation_identities({"dim": 3072}, ["h0"], cfg_a, 1, host_mapped_weights=False)
+    _, ns_true, id_true = _preparation_identities({"dim": 3072}, ["h0"], cfg_a, 1, host_mapped_weights=True)
+    assert "host_mapped_weights" not in ns_false
+    assert ns_true["host_mapped_weights"] is True
+    assert id_false != id_true
+
+    # 4. Standalone load_vision_weights & ReferencePixtralVisionModel.from_checkpoint support HF/EXL3 snapshots.
+    vis_dir = tmp_path / "hf_exl3_vision"
+    vis_dir.mkdir()
+    vis_cfg = {
+        "architectures": ["NemoChonkForConditionalGeneration"],
+        "projector_hidden_act": "gelu",
+        "spatial_merge_size": 2,
+        "text_config": {"hidden_size": 128, "rms_norm_eps": 1e-5},
+        "vision_config": {
+            "hidden_size": 128,
+            "intermediate_size": 256,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "head_dim": 64,
+            "patch_size": 16,
+            "image_size": 64,
+            "rope_theta": 10000.0,
+            "norm_eps": 1e-5,
+        },
+    }
+    (vis_dir / "config.json").write_text(json.dumps(vis_cfg), encoding="utf-8")
+    mul1_t = torch.tensor([EXL3_MUL1_SENTINEL], dtype=torch.uint32)
+
+    def _exl3_lin(prefix: str, out_f: int, in_f: int) -> dict[str, torch.Tensor]:
+        # 2 bpw -> half_bits=4 -> 32 int16 words per 16x16 tile
+        return {
+            f"{prefix}.trellis": torch.zeros((in_f // 16, out_f // 16, 32), dtype=torch.int16),
+            f"{prefix}.suh": torch.ones((in_f,), dtype=torch.float16),
+            f"{prefix}.svh": torch.ones((out_f,), dtype=torch.float16),
+            f"{prefix}.mul1": mul1_t.clone(),
+        }
+
+    vt: dict[str, torch.Tensor] = {
+        "model.vision_tower.patch_conv.weight": torch.ones((128, 3, 16, 16), dtype=torch.bfloat16),
+        "model.vision_tower.ln_pre.weight": torch.ones((128,), dtype=torch.bfloat16),
+        "model.multi_modal_projector.pre_mm_projector_norm.weight": torch.ones((128,), dtype=torch.bfloat16),
+        "model.vision_tower.layers.0.attention_norm.weight": torch.ones((128,), dtype=torch.bfloat16),
+        "model.vision_tower.layers.0.ffn_norm.weight": torch.ones((128,), dtype=torch.bfloat16),
+    }
+    # Mix dense BF16 HF linears and EXL3 MUL1 linears
+    vt["model.multi_modal_projector.patch_merger.weight"] = torch.ones((128, 512), dtype=torch.bfloat16)
+    vt.update(_exl3_lin("model.multi_modal_projector.w_in", 128, 128))
+    vt.update(_exl3_lin("model.multi_modal_projector.w_out", 128, 128))
+    for proj in ("q_proj", "k_proj", "v_proj", "o_proj"):
+        vt.update(_exl3_lin(f"model.vision_tower.layers.0.attention.{proj}", 128, 128))
+    vt.update(_exl3_lin("model.vision_tower.layers.0.feed_forward.w1", 256, 128))
+    vt.update(_exl3_lin("model.vision_tower.layers.0.feed_forward.w2", 128, 256))
+    vt.update(_exl3_lin("model.vision_tower.layers.0.feed_forward.w3", 256, 128))
+    save_file(vt, str(vis_dir / "model.safetensors"))
+
+    spec = PixtralVisionSpec.from_config(vis_dir / "config.json")
+    assert spec.num_hidden_layers == 1
+    assert spec.projector_gelu_tanh_approximate is False
+    loaded_vis = load_vision_weights(vis_dir, "cpu")
+    assert loaded_vis.patch_conv.shape == (128, 768)
+    assert len(loaded_vis.layers) == 1
+    ref_vis = ReferencePixtralVisionModel.from_checkpoint(vis_dir, "cpu")
+    assert "vision_language_adapter.w_in.weight" in ref_vis.tensors
+    assert ref_vis.tensors["vision_language_adapter.w_in.weight"].shape == (128, 128)

@@ -111,7 +111,7 @@ def resolve_host_mapped_weights(
     tiered_enabled: bool,
     offload_only: bool,
     is_low_vram_discrete: bool,
-    command: str | None = None,
+    shares_resident_slabs: bool = False,
 ) -> bool:
     """Resolve ``--host-mapped-weights {auto,on,off}`` identically in planning and preparation."""
     if mode == "on":
@@ -122,7 +122,7 @@ def resolve_host_mapped_weights(
         return is_low_vram_discrete
     if not tiered_enabled:
         return False
-    if not offload_only and command == "export":
+    if not offload_only and shares_resident_slabs:
         return False
     return is_low_vram_discrete
 
@@ -291,7 +291,9 @@ _FLASH_GDP_OUT_COLS = 2_560
 
 
 def _gdp_mxfp8_dimensions(checkpoint: Checkpoint | None) -> tuple[int, int, int, int]:
-    if _is_flash_checkpoint(checkpoint):
+    est = getattr(checkpoint, "exl3_estimate", None)
+    is_flash = (est.config.dim >= _FLASH_HIDDEN_SIZE) if est is not None else _is_flash_checkpoint(checkpoint)
+    if is_flash:
         return (_FLASH_HIDDEN_SIZE, _FLASH_GDP_LAYERS, _FLASH_GDP_QKV_GATE_ROWS, _FLASH_GDP_OUT_COLS)
     return (_NANO_HIDDEN_SIZE, _NANO_GDP_LAYERS, _NANO_GDP_QKV_GATE_ROWS, _NANO_GDP_OUT_COLS)
 
@@ -539,7 +541,11 @@ class Mistral5Parameters(RecipeParameters):
             tiered_enabled=self.tiered_moe_offload.enabled,
             offload_only=self.tiered_moe_offload.offload_only,
             is_low_vram_discrete=_is_low_vram_discrete_gpus(context.gpus),
-            command=getattr(context, "command", None),
+            shares_resident_slabs=(
+                self.tiered_moe_offload.enabled
+                and not self.tiered_moe_offload.offload_only
+                and getattr(context, "command", None) == "export"
+            ),
         )
 
     def adjust_headroom_bytes(self, headroom_bytes: int, context: ParameterContext) -> int:
@@ -744,6 +750,7 @@ def _inspect_exl3_replacement(metadata: Path, replacement: Checkpoint) -> Checkp
     )
     base_fields = {item.name: getattr(replacement, item.name) for item in fields(Checkpoint)}
     base_fields.update(
+        served_model_name=_FLASH_SERVED_NAME if is_flash else _NANO_SERVED_NAME,
         device_bytes=estimate.device_bytes,
         draft_bytes=estimate.draft_bytes,
         ranks=exl3_ranks,
