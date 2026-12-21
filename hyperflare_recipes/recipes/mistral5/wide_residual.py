@@ -107,20 +107,16 @@ def should_emit_fused_mxfp8(
     ``session.native_dense_activations``) preserves the A16 path at small batch sizes
     and avoids padded 128-row scale stores.
     """
-    from hyperflare_recipes.components import sm103_projection
-    from hyperflare_recipes.components.dense_epilogues import SWIGLU_QUANT_MIN_AUTO_ROWS
+    from hyperflare_recipes.components.dense_epilogues import uses_quantized_dense_activation
 
-    if activation_mode == "a16":
-        return False
-    if device is not None and sm103_projection.is_sm103(device):
-        return False
-    if activation_mode == "quantized":
-        return True
-    if activation_mode == "auto":
-        if bool(getattr(session, "native_dense_activations", False)):
-            return True
-        return int(tokens) >= SWIGLU_QUANT_MIN_AUTO_ROWS
-    raise ValueError(f"Unsupported activation_mode: {activation_mode!r}")
+    if activation_mode not in ("auto", "a16", "quantized"):
+        raise ValueError(f"Unsupported activation_mode: {activation_mode!r}")
+    return uses_quantized_dense_activation(
+        tokens,
+        activation_mode=activation_mode,
+        session=session,
+        device=device,
+    )
 
 
 @triton.jit

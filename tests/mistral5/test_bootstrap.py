@@ -1121,14 +1121,17 @@ def test_preparation_config_and_recipe_dcp_planning_cpu() -> None:
 
 
 def test_uses_quantized_dense_activation_gating_cpu(monkeypatch) -> None:
-    """Shared auto-MXFP8 predicate gates on activation_mode, row threshold, native flag, and SM103."""
-    from hyperflare_recipes.components import sm103_projection
+    """Shared auto-MXFP8 predicate gates on activation_mode, row threshold, native flag, SM121, and SM103."""
+    from hyperflare_recipes.components import dense_epilogues, sm103_projection
     from hyperflare_recipes.components.dense_epilogues import (
         SWIGLU_QUANT_MIN_AUTO_ROWS,
+        SWIGLU_QUANT_MIN_AUTO_ROWS_SM121,
         uses_quantized_dense_activation,
     )
 
     monkeypatch.setattr(sm103_projection, "is_sm103", lambda dev: str(dev) == "cuda:1")
+    monkeypatch.setattr(dense_epilogues, "is_sm121", lambda dev: str(dev) == "cuda:2")
+    assert SWIGLU_QUANT_MIN_AUTO_ROWS_SM121 == 10
     default_session = SimpleNamespace(native_dense_activations=False)
     native_session = SimpleNamespace(native_dense_activations=True)
 
@@ -1167,6 +1170,24 @@ def test_uses_quantized_dense_activation_gating_cpu(monkeypatch) -> None:
     assert (
         uses_quantized_dense_activation(128, activation_mode="quantized", session=native_session, device="cuda:1")
         is False
+    )
+    assert (
+        uses_quantized_dense_activation(
+            SWIGLU_QUANT_MIN_AUTO_ROWS_SM121 - 1,
+            activation_mode="auto",
+            session=default_session,
+            device="cuda:2",
+        )
+        is False
+    )
+    assert (
+        uses_quantized_dense_activation(
+            SWIGLU_QUANT_MIN_AUTO_ROWS_SM121,
+            activation_mode="auto",
+            session=default_session,
+            device="cuda:2",
+        )
+        is True
     )
 
 

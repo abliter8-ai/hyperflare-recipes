@@ -149,11 +149,26 @@
   latent projection, the concurrent mixer, and the shared expert. Copy-engine
   peer DMA prefill all-reduce is disabled whenever `AsyncTransfer` is active,
   routing prefill reductions through the SM `AllReduce` channel.
+- **ExLlamaV3 (`EXL3`) `mul1` routed-expert checkpoints and host-mapped weights:**
+  `Recipe.inspect_replacement` detects `quantization_config.quant_method == "exl3"`
+  (`codebook="mul1"`) checkpoints, inspecting per-expert `.trellis` shards
+  directly for exact per-rank byte accounting without eager BF16 allocation and
+  supporting uniform or per-expert mixed bitwidths (`1.5–6.0 bpw`, up to four
+  bitwidth tiers per MoE layer) through `b12x` ungated `clamped_relu2`
+  (`limit=16.0`) `PreparedProjectionTrellisWeights`, alongside BF16 or EXL3
+  `mul1` MTP drafter projections. Passing `--host-mapped-weights {auto,on,off}`
+  (`auto` enables host mapping on discrete GPUs with at most 36 GiB VRAM during
+  export; `on` enables it unconditionally; `off` keeps tensors in VRAM) places
+  `tok_embeddings.weight`, `lm_head.weight`, and 2D+ `PixtralVisionWeights`
+  tensors in pinned host-mapped memory and subtracts them from resident GPU
+  weight sizing.
 - **Flags (`Mistral5Parameters`):** `--native-dense-activations`,
   `--no-stream-overlap`, `--no-context-parallel`,
-  `--draft-head-quantization {nvfp4,mxfp8}`, `--gdp-quantization {mxfp8}`,
+  `--draft-head-quantization {nvfp4,mxfp8}`, `--draft-vocab-size TOKENS`,
+  `--gdp-quantization {mxfp8}`,
   `--enable-offload`, `--offload-only`, `--offload-extents-dir`,
-  `--offload-max-concurrency`, `--steering-sidecar PATH` (see
+  `--offload-max-concurrency`, `--host-mapped-weights {auto,on,off}`,
+  `--steering-sidecar PATH` (see
   [Runtime steering](#runtime-steering)), plus standard vision and speculation
   flags (`--language-model-only`, `--image-concurrency`, `--no-mtp`,
   `--mtp-draft-tokens`, `--speculative-token-capacity`).

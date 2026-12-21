@@ -386,6 +386,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.draft_quantization.draft_head_quantization
 
     @property
+    def draft_vocab_size(self) -> int | None:
+        return self.parameters.draft_vocab_size
+
+    @property
     def gdp_quantization(self) -> str | None:
         return self.parameters.gdp_quantization.gdp_quantization
 
@@ -404,7 +408,6 @@ class PreparationConfig(BasePreparationConfig):
             self.parameters.speculation is not None
             and self.parameters.speculation.adaptive
             and self.parameters.speculation.draft_tokens == 3
-            and self.tiered_moe_offload.enabled
             and 3 not in base
         ):
             return tuple(sorted((*base, 3)))
@@ -485,6 +488,11 @@ class PreparationConfig(BasePreparationConfig):
             )
         if self.draft_head_quantization is not None and not self.mtp:
             raise ValueError("--draft-head-quantization requires enabled MTP speculation with positive draft depth")
+        if self.draft_vocab_size is not None:
+            if not self.mtp:
+                raise ValueError("--draft-vocab-size requires enabled MTP speculation with positive draft depth")
+            if len(self.devices) != 1:
+                raise ValueError("--draft-vocab-size is supported only for single-GPU (TP1) preparation")
         if self.mtp and max(self.speculative_widths) > 8:
             raise ValueError("Mistral 5 MTP verification supports at most seven draft tokens (width <= 8)")
         if self.speculative_fixed_width is not None and (
@@ -2116,11 +2124,16 @@ def _preparation_identities(
     forward_namespace: dict[str, object] = {}
     if config.draft_head_quantization is not None:
         forward_namespace["draft_head_quantization"] = config.draft_head_quantization
+    if config.draft_vocab_size is not None:
+        forward_namespace["draft_vocab_size"] = config.draft_vocab_size
     if config.gdp_quantization is not None:
         tuning_payload["gdp_quantization"] = config.gdp_quantization
         forward_namespace["gdp_quantization"] = config.gdp_quantization
     if steering_sidecar_sha256 is not None:
         forward_namespace["steering_sidecar_sha256"] = steering_sidecar_sha256
+    host_mapped_mode = getattr(config.parameters, "host_mapped_weights", "auto")
+    if host_mapped_mode != "auto":
+        forward_namespace["host_mapped_weights"] = host_mapped_mode
     if tiered_identity:
         forward_namespace.update(tiered_identity)
     tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
@@ -2212,13 +2225,23 @@ def prepare_rank(
         )
         cleanup.tiered = tiered
 
+        host_mapped_mode = getattr(config.parameters, "host_mapped_weights", "auto")
+        use_host_mapped_weights = (
+            host_mapped_mode == "on"
+            or (
+                host_mapped_mode == "auto"
+                and (tiered.enabled or model_cfg.is_exl3)
+                and is_low_vram_discrete
+            )
+        )
         host_weight_allocator = (
             core_storage.host_allocate
-            if (tiered.enabled and core_storage is not None and is_low_vram_discrete)
+            if (core_storage is not None and use_host_mapped_weights)
             else None
         )
 
-        with phase(progress, "Load model weights"), transient_storage_context(core_storage):
+        outer_transient = None if model_cfg.is_exl3 else core_storage
+        with phase(progress, "Load model weights"), transient_storage_context(outer_transient):
             weights = Mistral5Weights.load(
                 manifest,
                 device,
@@ -2226,6 +2249,7 @@ def prepare_rank(
                 include_mtp=config.mtp,
                 prepare_b12x_moe=True,
                 draft_head_quantization=config.draft_head_quantization,
+                draft_vocab_size=config.draft_vocab_size,
                 gdp_quantization=config.gdp_quantization,
                 steering_sidecar=config.steering_sidecar,
                 tiered_packer=tiered.packer,
@@ -2236,7 +2260,7 @@ def prepare_rank(
                 vision_weights = None
             else:
                 vision_spec = PixtralVisionSpec.from_config(model_cfg)
-                with DirectWeightLoader(
+                with transient_storage_context(core_storage), DirectWeightLoader(
                     manifest,
                     device,
                     prefixes=VISION_WEIGHT_PREFIXES,
@@ -2441,7 +2465,7 @@ def _prepare_rank_body(
 
         dcp_shards = None if context is None else context.shards
         tuning_identity, forward_namespace, identity = _preparation_identities(
-            json.loads((snapshot / "params.json").read_text(encoding="utf-8")),
+            json.loads(((snapshot / "params.json") if (snapshot / "params.json").is_file() else (snapshot / "config.json")).read_text(encoding="utf-8")),
             [s.header_sha256 for s in manifest.shards],
             config,
             shard.world_size,

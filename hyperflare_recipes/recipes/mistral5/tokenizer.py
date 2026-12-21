@@ -149,6 +149,16 @@ def convert_with_config(
     ``decode(..., skip_special_tokens=True)`` strips control tokens while
     preserving reasoning delimiters.
     """
+    snap_path = Path(snapshot)
+    if snap_path.is_dir() and not (snap_path / "tekken.json").is_file() and (snap_path / "tokenizer.json").is_file():
+        tokenizer = Tokenizer.from_file(str(snap_path / "tokenizer.json"))
+        tok_cfg_path = snap_path / "tokenizer_config.json"
+        tok_cfg = (
+            json.loads(tok_cfg_path.read_text(encoding="utf-8"))
+            if tok_cfg_path.is_file()
+            else {"tokenizer_class": "PreTrainedTokenizerFast", "model_max_length": int(model_max_length)}
+        )
+        return tokenizer, tok_cfg
     data = _load_tekken_payload(snapshot)
     pattern, vocab_size, num_special, special_tokens, bpe_ranks = _parse_tekken_tables(data)
 
@@ -252,3 +262,61 @@ def runtime_assets(
     if template is not None:
         assets["chat_template"] = verified_file_asset(Path(template))
     return assets
+
+
+def build_draft_vocab_shortlist(
+    snapshot: str | Path,
+    draft_vocab_size: int,
+    *,
+    full_vocab_size: int = 262_144,
+) -> list[int]:
+    """Build a deterministic sorted token-ID shortlist of length ``draft_vocab_size`` for TP1 MTP proposals.
+
+    Preserves all Tekken special/control tokens (``0..num_special-1``) and all 256 base
+    single-byte tokens (``num_special..num_special+255``), then fills the remaining budget
+    with lowest-rank Tekken BPE merges split 3:1 between pure-ASCII and multilingual UTF-8
+    tokens (backfilling from whichever pool has remaining entries). Falls back to
+    ``0..draft_vocab_size-1`` when ``tekken.json`` is absent or smaller than ``draft_vocab_size``.
+    """
+    if type(draft_vocab_size) is not int or not (128 <= draft_vocab_size < full_vocab_size):
+        raise ValueError(
+            f"draft_vocab_size must be an integer in [128, {full_vocab_size}), got {draft_vocab_size!r}"
+        )
+    if draft_vocab_size % 128 != 0:
+        raise ValueError(f"draft_vocab_size must be divisible by 128, got {draft_vocab_size}")
+    tekken_path = _resolve_tekken_path(snapshot)
+    if not tekken_path.is_file():
+        return list(range(draft_vocab_size))
+    data = _load_tekken_payload(tekken_path)
+    _, vocab_size, num_special, _, bpe_ranks = _parse_tekken_tables(data)
+    if vocab_size <= draft_vocab_size:
+        return list(range(draft_vocab_size))
+    base_count = min(draft_vocab_size, num_special + 256)
+    selected: list[int] = list(range(base_count))
+    remaining = draft_vocab_size - len(selected)
+    if remaining <= 0:
+        return selected
+    ascii_ids: list[int] = []
+    non_ascii_ids: list[int] = []
+    for raw_bytes, rank in sorted(bpe_ranks.items(), key=lambda kv: kv[1]):
+        if rank < 256:
+            continue
+        tok_id = num_special + rank
+        if all(b < 128 for b in raw_bytes):
+            ascii_ids.append(tok_id)
+        else:
+            non_ascii_ids.append(tok_id)
+    ascii_take = min(len(ascii_ids), (remaining * 3) // 4)
+    non_ascii_take = min(len(non_ascii_ids), remaining - ascii_take)
+    leftover = remaining - ascii_take - non_ascii_take
+    if leftover > 0 and ascii_take < len(ascii_ids):
+        extra = min(leftover, len(ascii_ids) - ascii_take)
+        ascii_take += extra
+        leftover -= extra
+    if leftover > 0 and non_ascii_take < len(non_ascii_ids):
+        extra = min(leftover, len(non_ascii_ids) - non_ascii_take)
+        non_ascii_take += extra
+    selected.extend(ascii_ids[:ascii_take])
+    selected.extend(non_ascii_ids[:non_ascii_take])
+    selected.sort()
+    return selected

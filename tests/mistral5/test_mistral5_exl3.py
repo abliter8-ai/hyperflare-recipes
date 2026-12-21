@@ -1,0 +1,851 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""Unit and GPU integration tests for Mistral 5 Hugging Face NemoChonk + EXL3 MUL1 support."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+from ignition.errors import UsageError
+from ignition.parameters import ParameterContext
+from ignition.preparation.checkpoint import CheckpointError
+from ignition.preparation.rebuild_manifest import declare_weights, declared_views
+from safetensors.torch import save_file
+
+from hyperflare_recipes.components.parallel import TensorParallelShard
+from hyperflare_recipes.recipes.mistral5.config import Mistral5Config
+from hyperflare_recipes.recipes.mistral5.exl3 import (
+    EXL3_MUL1_SENTINEL,
+    Mistral5Exl3Bytes,
+    dequantize_mul1_linear,
+    estimate_mistral5_exl3_bytes,
+    hadamard_128_matrix,
+    is_exl3_quantization,
+    is_hf_nemochonk_config,
+    mistral5_config_dict_from_hf,
+    mul1_codebook_lut,
+    validate_hf_checkpoint_inventory,
+    validate_mistral5_exl3_quantization,
+)
+from hyperflare_recipes.recipes.mistral5.recipe import (
+    RECIPE,
+    Mistral5Exl3Checkpoint,
+    Mistral5Parameters,
+)
+from hyperflare_recipes.recipes.mistral5.vision import (
+    VISION_WEIGHT_PREFIXES,
+    PixtralVisionSpec,
+    PixtralVisionWeights,
+)
+from hyperflare_recipes.recipes.mistral5.weights import (
+    Mistral5Weights,
+    inspect_mistral5_checkpoint,
+    validate_checkpoint_inventory,
+)
+
+
+def _sample_hf_nemochonk_config(*, tiny: bool = False) -> dict:
+    if tiny:
+        pattern = "M-*E"
+        text = {
+            "vocab_size": 256,
+            "hidden_size": 256,
+            "intermediate_size": 256,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 128,
+            "max_position_embeddings": 4096,
+            "rms_norm_eps": 1e-5,
+            "tie_word_embeddings": False,
+            "unemb_logits_in_fp32": True,
+            "hybrid_layer_pattern": pattern,
+            "ffn_type": "squared_relu",
+            "squared_relu_tanh_clamp_scale": 16.0,
+            "gdp_n_qk_heads": 4,
+            "gdp_n_v_heads": 4,
+            "gdp_qk_head_dim": 128,
+            "gdp_v_head_dim": 64,
+            "gdp_conv_kernel_size": 4,
+            "gdp_num_householder": 2,
+            "gdp_decay_lower_bound": None,
+            "dsa_topk": 64,
+            "dsa_n_heads": 2,
+            "dsa_head_dim": 128,
+            "dsa_norm_eps": 1e-6,
+            "moe_num_experts": 6,
+            "moe_num_experts_per_tok": 2,
+            "moe_routed_scale": 3.16,
+            "moe_expert_hidden_dim": 256,
+            "moe_num_shared_experts": 1,
+            "moe_expert_latent_dim": 128,
+            "moe_expert_latent_rms_norm": True,
+            "moe_shortcut_pos1": True,
+            "moe_router_bias_space": "score",
+            "wide_residual_num_streams": 3,
+            "wide_residual_max_forget": 0.1,
+            "mtp_num_hidden_layers": 1,
+            "mtp_depth": 3,
+            "mtp_is_moe": True,
+            "mtp_shortcut_moe": True,
+            "mtp_norm_strategy": "megatron",
+            "mtp_dsa_topk": 64,
+            "mtp_dsa_n_heads": 2,
+            "mtp_dsa_head_dim": 128,
+            "mtp_dsa_norm_eps": 1e-6,
+        }
+        vision = {
+            "hidden_size": 128,
+            "intermediate_size": 256,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 1,
+            "num_channels": 3,
+            "image_size": 28,
+            "patch_size": 14,
+            "rope_theta": 10000.0,
+        }
+    else:
+        pattern = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
+        text = {
+            "vocab_size": 262144,
+            "hidden_size": 3072,
+            "intermediate_size": 12288,
+            "num_hidden_layers": 40,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 1,
+            "head_dim": 256,
+            "max_position_embeddings": 1048576,
+            "rms_norm_eps": 1e-5,
+            "tie_word_embeddings": False,
+            "unemb_logits_in_fp32": True,
+            "hybrid_layer_pattern": pattern,
+            "ffn_type": "squared_relu",
+            "squared_relu_tanh_clamp_scale": 16.0,
+            "gdp_n_qk_heads": 24,
+            "gdp_n_v_heads": 24,
+            "gdp_qk_head_dim": 128,
+            "gdp_v_head_dim": 64,
+            "gdp_conv_kernel_size": 4,
+            "gdp_num_householder": 3,
+            "gdp_decay_lower_bound": None,
+            "dsa_topk": 2048,
+            "dsa_n_heads": 4,
+            "dsa_head_dim": 128,
+            "dsa_norm_eps": 1e-6,
+            "moe_num_experts": 512,
+            "moe_num_experts_per_tok": 10,
+            "moe_routed_scale": 3.16,
+            "moe_expert_hidden_dim": 4096,
+            "moe_num_shared_experts": 1,
+            "moe_expert_latent_dim": 768,
+            "moe_expert_latent_rms_norm": True,
+            "moe_shortcut_pos1": True,
+            "moe_router_bias_space": "score",
+            "wide_residual_num_streams": 3,
+            "wide_residual_max_forget": 0.1,
+            "mtp_num_hidden_layers": 1,
+            "mtp_depth": 3,
+            "mtp_is_moe": True,
+            "mtp_shortcut_moe": True,
+            "mtp_norm_strategy": "megatron",
+            "mtp_dsa_topk": 2048,
+            "mtp_dsa_n_heads": 4,
+            "mtp_dsa_head_dim": 128,
+            "mtp_dsa_norm_eps": 1e-6,
+        }
+        vision = {
+            "hidden_size": 2048,
+            "intermediate_size": 6144,
+            "num_hidden_layers": 30,
+            "num_attention_heads": 16,
+            "num_channels": 3,
+            "image_size": 1540,
+            "patch_size": 14,
+            "rope_theta": 10000.0,
+        }
+
+    return {
+        "architectures": ["NemoChonkForConditionalGeneration"],
+        "model_type": "nemochonk",
+        "hidden_size": text["hidden_size"],
+        "vocab_size": text["vocab_size"],
+        "num_hidden_layers": text["num_hidden_layers"],
+        "max_position_embeddings": text["max_position_embeddings"],
+        "image_token_id": 10,
+        "image_break_token_id": 12,
+        "image_end_token_id": 13,
+        "spatial_merge_size": 2,
+        "projector_hidden_act": "gelu_pytorch_tanh",
+        "add_pre_mm_projector_layer_norm": True,
+        "adapter_bias": False,
+        "tie_word_embeddings": False,
+        "text_config": text,
+        "vision_config": vision,
+        "quantization_config": {
+            "quant_method": "exl3",
+            "version": "1.7.5",
+            "bits": 2,
+            "bpw": 2.1833,
+            "head_bits": 6,
+            "out_scales": "auto",
+            "codebook": "mul1",
+            "vision_bits": 6,
+            "mtp_bits": 2,
+        },
+    }
+
+
+def _make_exl3_tensors(
+    prefix: str, out_dim: int, in_dim: int, bits: float, *, seed: int
+) -> dict[str, torch.Tensor]:
+    g = torch.Generator().manual_seed(seed)
+    half_bits = int(round(bits * 2))
+    tile_i16 = 8 * half_bits
+    trellis = torch.randint(
+        -32768, 32767, (in_dim // 16, out_dim // 16, tile_i16), generator=g, dtype=torch.int16
+    )
+    suh = (torch.randn((in_dim,), generator=g) * 0.2 + 0.5).to(torch.float16)
+    svh = (torch.randn((out_dim,), generator=g) * 0.2 + 0.5).to(torch.float16)
+    mul1 = torch.tensor([int(EXL3_MUL1_SENTINEL) - (1 << 32)], dtype=torch.int32)
+    return {
+        f"{prefix}.trellis": trellis,
+        f"{prefix}.suh": suh,
+        f"{prefix}.svh": svh,
+        f"{prefix}.mul1": mul1,
+    }
+
+
+def _write_tiny_hf_exl3_snapshot(root: Path, *, mixed_bits: tuple[int | float, ...] = (2, 2.5, 3)) -> Path:
+    raw = _sample_hf_nemochonk_config(tiny=True)
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "config.json").write_text(json.dumps(raw, indent=2), encoding="utf-8")
+    cfg = Mistral5Config.load(root)
+
+    g = torch.Generator().manual_seed(1234)
+    tensors: dict[str, torch.Tensor] = {
+        "model.language_model.embed_tokens.weight": torch.randn(
+            (cfg.vocab_size, cfg.dim), generator=g, dtype=torch.bfloat16
+        )
+        * 0.05,
+        "model.language_model.norm.weight": torch.ones((cfg.dim,), dtype=torch.bfloat16),
+        "model.language_model.wide_residual_readout.read_logit": torch.zeros((3,), dtype=torch.bfloat16),
+    }
+    tensors.update(_make_exl3_tensors("lm_head", cfg.vocab_size, cfg.dim, 4, seed=10))
+
+    # Block 0: GDP + Dense FFN
+    b0 = "model.language_model.layers.0"
+    tensors[f"{b0}.attention_norm.weight"] = torch.ones((cfg.dim,), dtype=torch.bfloat16)
+    for k in ("reader.read_logit", "writer.write_logit", "writer.retention_logit"):
+        tensors[f"{b0}.attention_connection.{k}"] = torch.zeros((3,), dtype=torch.bfloat16)
+        tensors[f"{b0}.ffn_connection.{k}"] = torch.zeros((3,), dtype=torch.bfloat16)
+    gdp = cfg.gdp
+    tensors.update(_make_exl3_tensors(f"{b0}.mixer.q_proj", gdp.q_dim, cfg.dim, 3, seed=20))
+    tensors.update(_make_exl3_tensors(f"{b0}.mixer.k_proj", gdp.k_dim, cfg.dim, 3, seed=21))
+    tensors.update(_make_exl3_tensors(f"{b0}.mixer.v_proj", gdp.v_dim, cfg.dim, 3, seed=22))
+    tensors.update(_make_exl3_tensors(f"{b0}.mixer.o_gate_proj", gdp.output_dim, cfg.dim, 3, seed=23))
+    tensors.update(_make_exl3_tensors(f"{b0}.mixer.o_proj", cfg.dim, gdp.output_dim, 3, seed=24))
+    tensors[f"{b0}.mixer.decay_proj.weight"] = torch.randn(
+        (gdp.decay_dim, cfg.dim), generator=g, dtype=torch.float16
+    ) * 0.05
+    tensors[f"{b0}.mixer.beta_proj.weight"] = torch.randn(
+        (gdp.beta_dim, cfg.dim), generator=g, dtype=torch.float16
+    ) * 0.05
+    tensors[f"{b0}.mixer.conv1d.weight"] = torch.randn(
+        (gdp.conv_dim, 1, gdp.conv_kernel_size), generator=g, dtype=torch.bfloat16
+    ) * 0.05
+    tensors[f"{b0}.mixer.A_log"] = torch.zeros((gdp.n_v_heads,), dtype=torch.float32)
+    tensors[f"{b0}.mixer.dt_bias"] = torch.ones((gdp.n_v_heads,), dtype=torch.bfloat16)
+    tensors[f"{b0}.mixer.o_norm.weight"] = torch.ones((gdp.output_dim,), dtype=torch.bfloat16)
+    tensors[f"{b0}.ffn_norm.weight"] = torch.ones((cfg.dim,), dtype=torch.bfloat16)
+    tensors.update(_make_exl3_tensors(f"{b0}.ffn.w1", cfg.hidden_dim, cfg.dim, 3, seed=25))
+    tensors.update(_make_exl3_tensors(f"{b0}.ffn.w2", cfg.dim, cfg.hidden_dim, 3, seed=26))
+
+    # Block 1: Sparse MQA + Shortcut Latent MoE (mixed-tier routed experts)
+    b1 = "model.language_model.layers.1"
+    tensors[f"{b1}.attention_norm.weight"] = torch.ones((cfg.dim,), dtype=torch.bfloat16)
+    tensors[f"{b1}.ffn_norm.weight"] = torch.ones((cfg.dim,), dtype=torch.bfloat16)
+    for k in ("reader.read_logit", "writer.write_logit", "writer.retention_logit"):
+        tensors[f"{b1}.attention_connection.{k}"] = torch.zeros((3,), dtype=torch.bfloat16)
+        tensors[f"{b1}.ffn_connection.{k}"] = torch.zeros((3,), dtype=torch.bfloat16)
+    q_dim = cfg.n_heads * cfg.head_dim
+    kv_dim = cfg.n_kv_heads * cfg.head_dim
+    tensors.update(_make_exl3_tensors(f"{b1}.mixer.q_proj", q_dim, cfg.dim, 4, seed=30))
+    tensors.update(_make_exl3_tensors(f"{b1}.mixer.k_proj", kv_dim, cfg.dim, 4, seed=31))
+    tensors.update(_make_exl3_tensors(f"{b1}.mixer.v_proj", kv_dim, cfg.dim, 4, seed=32))
+    tensors.update(_make_exl3_tensors(f"{b1}.mixer.o_proj", cfg.dim, q_dim, 4, seed=33))
+    dsa = cfg.dsa
+    for nname, width in (("indexer_q_input_norm", cfg.dim), ("indexer_k_norm", dsa.head_dim)):
+        tensors[f"{b1}.mixer.{nname}.weight"] = torch.ones((width,), dtype=torch.float16)
+        tensors[f"{b1}.mixer.{nname}.bias"] = torch.zeros((width,), dtype=torch.float16)
+    tensors[f"{b1}.mixer.indexer_wq_b.weight"] = torch.randn(
+        (dsa.n_heads * dsa.head_dim, cfg.dim), generator=g, dtype=torch.float16
+    ) * 0.05
+    tensors[f"{b1}.mixer.indexer_wk.weight"] = torch.randn(
+        (dsa.head_dim, cfg.dim), generator=g, dtype=torch.float16
+    ) * 0.05
+    tensors[f"{b1}.mixer.indexer_weights_proj.weight"] = torch.randn(
+        (dsa.n_heads, cfg.dim), generator=g, dtype=torch.float16
+    ) * 0.05
+
+    moe = cfg.moe
+    tensors[f"{b1}.ffn.shortcut_moe_reader.read_logit"] = torch.zeros((3,), dtype=torch.bfloat16)
+    tensors[f"{b1}.ffn.shortcut_moe_pre_norm.weight"] = torch.ones((cfg.dim,), dtype=torch.bfloat16)
+    tensors[f"{b1}.ffn.gate.weight"] = torch.randn(
+        (moe.num_experts, cfg.dim), generator=g, dtype=torch.float16
+    ) * 0.1
+    tensors[f"{b1}.ffn.router_biases"] = torch.zeros((moe.num_experts,), dtype=torch.float32)
+    tensors.update(
+        _make_exl3_tensors(f"{b1}.ffn.routed_expert_down_proj", moe.expert_latent_dim, cfg.dim, 4, seed=40)
+    )
+    tensors[f"{b1}.ffn.routed_expert_norm.weight"] = torch.ones(
+        (moe.expert_latent_dim,), dtype=torch.bfloat16
+    )
+    tensors.update(
+        _make_exl3_tensors(f"{b1}.ffn.routed_expert_up_proj", cfg.dim, moe.expert_latent_dim, 4, seed=41)
+    )
+    tensors.update(
+        _make_exl3_tensors(f"{b1}.ffn.shared_w1", moe.shared_intermediate_dim, cfg.dim, 3, seed=42)
+    )
+    tensors.update(
+        _make_exl3_tensors(f"{b1}.ffn.shared_w2", cfg.dim, moe.shared_intermediate_dim, 3, seed=43)
+    )
+    for e in range(moe.num_experts):
+        b_w1 = mixed_bits[e % len(mixed_bits)]
+        b_w2 = mixed_bits[(e + 1) % len(mixed_bits)]
+        tensors.update(
+            _make_exl3_tensors(
+                f"{b1}.ffn.experts.{e}.w1",
+                moe.expert_hidden_dim,
+                moe.expert_latent_dim,
+                b_w1,
+                seed=100 + 2 * e,
+            )
+        )
+        tensors.update(
+            _make_exl3_tensors(
+                f"{b1}.ffn.experts.{e}.w2",
+                moe.expert_latent_dim,
+                moe.expert_hidden_dim,
+                b_w2,
+                seed=101 + 2 * e,
+            )
+        )
+
+    # MTP layer (uniform K2 routed experts + float dense projections matching HF EXL3 layout)
+    tensors["mtp.norm.weight"] = torch.ones((cfg.dim,), dtype=torch.bfloat16)
+    tensors["mtp.pre_fc_norm_embedding.weight"] = torch.ones((cfg.dim,), dtype=torch.bfloat16)
+    tensors["mtp.pre_fc_norm_hidden.weight"] = torch.ones((cfg.dim,), dtype=torch.bfloat16)
+    tensors["mtp.fc.weight"] = torch.randn((cfg.dim, 2 * cfg.dim), generator=g, dtype=torch.float16) * 0.05
+    mp0 = "mtp.layers.0"
+    tensors[f"{mp0}.attention_norm.weight"] = torch.ones((cfg.dim,), dtype=torch.bfloat16)
+    tensors[f"{mp0}.ffn_norm.weight"] = torch.ones((cfg.dim,), dtype=torch.bfloat16)
+    tensors[f"{mp0}.mixer.q_proj.weight"] = torch.randn((q_dim, cfg.dim), generator=g, dtype=torch.float16) * 0.05
+    tensors[f"{mp0}.mixer.k_proj.weight"] = torch.randn((kv_dim, cfg.dim), generator=g, dtype=torch.float16) * 0.05
+    tensors[f"{mp0}.mixer.v_proj.weight"] = torch.randn((kv_dim, cfg.dim), generator=g, dtype=torch.float16) * 0.05
+    tensors[f"{mp0}.mixer.o_proj.weight"] = torch.randn((cfg.dim, q_dim), generator=g, dtype=torch.float16) * 0.05
+    for nname, width in (("indexer_q_input_norm", cfg.dim), ("indexer_k_norm", dsa.head_dim)):
+        tensors[f"{mp0}.mixer.{nname}.weight"] = torch.ones((width,), dtype=torch.float16)
+        tensors[f"{mp0}.mixer.{nname}.bias"] = torch.zeros((width,), dtype=torch.float16)
+    tensors[f"{mp0}.mixer.indexer_wq_b.weight"] = torch.randn(
+        (dsa.n_heads * dsa.head_dim, cfg.dim), generator=g, dtype=torch.float16
+    ) * 0.05
+    tensors[f"{mp0}.mixer.indexer_wk.weight"] = torch.randn(
+        (dsa.head_dim, cfg.dim), generator=g, dtype=torch.float16
+    ) * 0.05
+    tensors[f"{mp0}.mixer.indexer_weights_proj.weight"] = torch.randn(
+        (dsa.n_heads, cfg.dim), generator=g, dtype=torch.float16
+    ) * 0.05
+    tensors[f"{mp0}.ffn.shortcut_moe_pre_norm.weight"] = torch.ones((cfg.dim,), dtype=torch.bfloat16)
+    tensors[f"{mp0}.ffn.gate.weight"] = torch.randn((moe.num_experts, cfg.dim), generator=g, dtype=torch.float16) * 0.1
+    tensors[f"{mp0}.ffn.router_biases"] = torch.zeros((moe.num_experts,), dtype=torch.float32)
+    tensors[f"{mp0}.ffn.routed_expert_down_proj.weight"] = torch.randn(
+        (moe.expert_latent_dim, cfg.dim), generator=g, dtype=torch.float16
+    ) * 0.05
+    tensors[f"{mp0}.ffn.routed_expert_norm.weight"] = torch.ones((moe.expert_latent_dim,), dtype=torch.bfloat16)
+    tensors[f"{mp0}.ffn.routed_expert_up_proj.weight"] = torch.randn(
+        (cfg.dim, moe.expert_latent_dim), generator=g, dtype=torch.float16
+    ) * 0.05
+    tensors[f"{mp0}.ffn.shared_w1.weight"] = torch.randn(
+        (moe.shared_intermediate_dim, cfg.dim), generator=g, dtype=torch.float16
+    ) * 0.05
+    tensors[f"{mp0}.ffn.shared_w2.weight"] = torch.randn(
+        (cfg.dim, moe.shared_intermediate_dim), generator=g, dtype=torch.float16
+    ) * 0.05
+    for e in range(moe.num_experts):
+        tensors.update(
+            _make_exl3_tensors(
+                f"{mp0}.ffn.experts.{e}.w1",
+                moe.expert_hidden_dim,
+                moe.expert_latent_dim,
+                2,
+                seed=200 + 2 * e,
+            )
+        )
+        tensors.update(
+            _make_exl3_tensors(
+                f"{mp0}.ffn.experts.{e}.w2",
+                moe.expert_latent_dim,
+                moe.expert_hidden_dim,
+                2,
+                seed=201 + 2 * e,
+            )
+        )
+
+    # Pixtral vision tower (1 layer, EXL3 projections + BF16 patch_conv/norms + FP16 patch_merger)
+    v = cfg.vision
+    assert v is not None
+    tensors["model.vision_tower.ln_pre.weight"] = torch.ones((v.hidden_size,), dtype=torch.bfloat16)
+    tensors["model.vision_tower.patch_conv.weight"] = torch.randn(
+        (v.hidden_size, v.num_channels, v.patch_size, v.patch_size), generator=g, dtype=torch.bfloat16
+    ) * 0.05
+    tensors["model.multi_modal_projector.pre_mm_projector_norm.weight"] = torch.ones(
+        (v.hidden_size,), dtype=torch.bfloat16
+    )
+    tensors["model.multi_modal_projector.patch_merger.weight"] = torch.randn(
+        (v.hidden_size, v.hidden_size * 4), generator=g, dtype=torch.float16
+    ) * 0.05
+    tensors.update(
+        _make_exl3_tensors("model.multi_modal_projector.w_in", cfg.dim, v.hidden_size, 6, seed=300)
+    )
+    tensors.update(
+        _make_exl3_tensors("model.multi_modal_projector.w_out", cfg.dim, cfg.dim, 6, seed=301)
+    )
+    vl0 = "model.vision_tower.layers.0"
+    tensors[f"{vl0}.attention_norm.weight"] = torch.ones((v.hidden_size,), dtype=torch.bfloat16)
+    tensors[f"{vl0}.ffn_norm.weight"] = torch.ones((v.hidden_size,), dtype=torch.bfloat16)
+    for idx_p, proj in enumerate(("q_proj", "k_proj", "v_proj", "o_proj")):
+        tensors.update(
+            _make_exl3_tensors(f"{vl0}.attention.{proj}", v.hidden_size, v.hidden_size, 6, seed=310 + idx_p)
+        )
+    tensors.update(
+        _make_exl3_tensors(f"{vl0}.feed_forward.w1", v.intermediate_size, v.hidden_size, 6, seed=320)
+    )
+    tensors.update(
+        _make_exl3_tensors(f"{vl0}.feed_forward.w2", v.hidden_size, v.intermediate_size, 6, seed=321)
+    )
+    tensors.update(
+        _make_exl3_tensors(f"{vl0}.feed_forward.w3", v.intermediate_size, v.hidden_size, 6, seed=322)
+    )
+
+    save_file(tensors, str(root / "model.safetensors"))
+    return root
+
+
+def test_hf_nemochonk_config_translation() -> None:
+    raw = _sample_hf_nemochonk_config(tiny=False)
+    assert is_hf_nemochonk_config(raw)
+    assert is_exl3_quantization(raw["quantization_config"])
+    translated = mistral5_config_dict_from_hf(raw)
+    cfg = Mistral5Config.from_dict(raw)
+    assert cfg.is_hf_layout is True
+    assert cfg.is_exl3 is True
+    assert cfg.n_layers == 72
+    assert cfg.num_blocks == 40
+    assert cfg.num_gdp_blocks == 32
+    assert cfg.num_sparse_mqa_blocks == 8
+    assert cfg.num_moe_blocks == 28
+    assert cfg.num_dense_ffn_blocks == 4
+    assert cfg.dsa.fp8_kv_cache is True
+    assert cfg.mtp is not None and cfg.mtp.dsa is not None
+    assert cfg.mtp.dsa.fp8_kv_cache is False
+    assert translated["n_layers"] == 72
+
+
+def test_exl3_quantization_validation_fail_closed() -> None:
+    valid = _sample_hf_nemochonk_config(tiny=True)["quantization_config"]
+    validate_mistral5_exl3_quantization(valid)
+    with pytest.raises(ValueError, match="codebook='mul1'"):
+        validate_mistral5_exl3_quantization({**valid, "codebook": "mcg"})
+    with pytest.raises(ValueError, match="out_scales"):
+        validate_mistral5_exl3_quantization({**valid, "out_scales": "bogus"})
+    with pytest.raises(ValueError, match="mtp_bits"):
+        validate_mistral5_exl3_quantization({**valid, "mtp_bits": 7})
+
+
+def test_exl3_recipe_rejects_sm103_and_offload(tmp_path: Path) -> None:
+    snap = _write_tiny_hf_exl3_snapshot(tmp_path / "tiny_exl3")
+    assert RECIPE.inspect_replacement is not None
+    ckpt = RECIPE.inspect_replacement(snap, RECIPE.checkpoints[0])
+    assert isinstance(ckpt, Mistral5Exl3Checkpoint)
+    assert ckpt.exl3_codebook == "mul1"
+    assert isinstance(ckpt.exl3_estimate, Mistral5Exl3Bytes)
+
+    sm103_gpu = SimpleNamespace(
+        capability=(10, 3), total_bytes=96 << 30, free_bytes=96 << 30, integrated=False
+    )
+    sm120_gpu = SimpleNamespace(
+        capability=(12, 0), total_bytes=16 << 30, free_bytes=16 << 30, integrated=False
+    )
+    params: Mistral5Parameters = RECIPE.parameters
+    ctx_sm103 = ParameterContext(
+        recipe=RECIPE,
+        checkpoint=ckpt,
+        root=params,
+        defaults=params,
+        gpus=(sm103_gpu, sm103_gpu),
+        world_size=2,
+    )
+    with pytest.raises(UsageError, match="SM103"):
+        params.validate(ctx_sm103)
+
+    offload_params = replace(
+        params,
+        tiered_moe_offload=replace(params.tiered_moe_offload, enabled=True),
+    )
+    ctx_offload = ParameterContext(
+        recipe=RECIPE,
+        checkpoint=ckpt,
+        root=offload_params,
+        defaults=params,
+        gpus=(sm120_gpu, sm120_gpu),
+        world_size=2,
+    )
+    with pytest.raises(UsageError, match="--enable-offload"):
+        offload_params.validate(ctx_offload)
+
+
+def test_tiny_hf_exl3_inventory_and_bytes(tmp_path: Path) -> None:
+    snap = _write_tiny_hf_exl3_snapshot(tmp_path / "tiny_exl3")
+    manifest = inspect_mistral5_checkpoint(snap)
+    counts = validate_checkpoint_inventory(manifest, include_mtp=True, include_vision=True)
+    assert counts["backbone"] > 0 and counts["mtp"] > 0 and counts["vision"] > 0
+    counts_no_vis = validate_hf_checkpoint_inventory(manifest, include_mtp=False, include_vision=False)
+    assert counts_no_vis["mtp"] == 0 and counts_no_vis["vision"] == 0
+
+    est = estimate_mistral5_exl3_bytes(snap)
+    b_tp1 = est.rank_weights_bytes(1, include_mtp=True, gdp_quantization="mxfp8")
+    b_tp2 = est.rank_weights_bytes(2, include_mtp=True, gdp_quantization="mxfp8")
+    assert 0 < b_tp2 < b_tp1
+
+    # Exceeding 4 unique bitrates in one layer fails closed.
+    bad_dir = tmp_path / "bad_5tier"
+    _write_tiny_hf_exl3_snapshot(bad_dir, mixed_bits=(2, 2.5, 3, 3.5, 4))
+    bad_manifest = inspect_mistral5_checkpoint(bad_dir)
+    with pytest.raises(CheckpointError, match="at most 4 distinct bitrates"):
+        validate_checkpoint_inventory(bad_manifest)
+
+
+@pytest.mark.parametrize(
+    "staged_dir",
+    [
+        "/mnt/vault-hdd1/model-archive/staging/abliter8-ai__NemoChonk-Nano-95B-A7B-GSQ-RCO-EXL3-2.18bpw",
+        "/mnt/vault-hdd1/model-archive/staging/abliter8-ai__NemoChonk-Nano-95B-A7B-GSQ-RCO-EXL3-3.16bpw",
+    ],
+)
+def test_staged_nemochonk_exl3_checkpoints_if_present(staged_dir: str) -> None:
+    path = Path(staged_dir)
+    if not path.is_dir():
+        pytest.skip(f"Staged checkpoint not present at {staged_dir}")
+    manifest = inspect_mistral5_checkpoint(path)
+    counts = validate_checkpoint_inventory(manifest, include_mtp=True, include_vision=True)
+    assert counts["total"] == len(manifest.tensors)
+    est = estimate_mistral5_exl3_bytes(path)
+    tp2_mxfp8 = est.rank_weights_bytes(2, include_mtp=True, gdp_quantization="mxfp8")
+    tp1_mxfp8 = est.rank_weights_bytes(1, include_mtp=True, gdp_quantization="mxfp8")
+    assert tp2_mxfp8 < tp1_mxfp8
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for EXL3 GPU loader test")
+def test_gpu_hf_exl3_loader_rebuild_declaration_and_moe_forward(tmp_path: Path) -> None:
+    from b12x.preparation import PreparationSession
+    from ignition.preparation.scratch import ScratchArena
+
+    from hyperflare_recipes.components.weights import DirectWeightLoader
+    from hyperflare_recipes.recipes.mistral5.moe import (
+        LatentMoEScratch,
+        PreparedLatentMoE,
+    )
+
+    cap = torch.cuda.get_device_capability(0)
+    if cap[0] != 12:
+        pytest.skip(f"b12x SM120/SM121 required, got SM{cap[0]}{cap[1]}")
+
+    snap = _write_tiny_hf_exl3_snapshot(tmp_path / "gpu_tiny_exl3", mixed_bits=(2, 2.5, 3))
+    manifest = inspect_mistral5_checkpoint(snap)
+    device = torch.device("cuda", 0)
+    weights = Mistral5Weights.load(
+        manifest,
+        device,
+        shard=TensorParallelShard(0, 1),
+        include_mtp=True,
+        gdp_quantization="mxfp8",
+    )
+
+    vision_spec = PixtralVisionSpec.from_config(manifest.config)
+    with DirectWeightLoader(manifest, device, prefixes=VISION_WEIGHT_PREFIXES) as vloader:
+        vision_weights = PixtralVisionWeights.load(
+            vloader, spec=vision_spec, shard=TensorParallelShard(0, 1)
+        )
+
+    decl = declare_weights(
+        {"weights": weights, "vision": vision_weights},
+        components={
+            "weights.embedding": "embedding",
+            "weights.readout_logit": "readout",
+            "weights.norm": "readout",
+            "weights.lm_head": "lm_head",
+            "weights.mtp": "mtp",
+            "vision": "vision",
+        },
+        layers=("blocks",),
+    )
+    views = list(declared_views(decl))
+    names = [v[0] for v in views]
+    assert any("blocks[1].ffn.expert_trellis.rotations.intermediate" in n for n in names)
+    assert any("blocks[1].ffn.expert_trellis.descriptor_map" in n for n in names)
+    assert any("mtp.ffn.expert_trellis.intermediate_rotations" in n for n in names)
+    assert len(names) == len(set(names))
+    assert any("blocks[1].ffn.experts._impl.w1_fp4" in n for n in names)
+    assert any("blocks[1].ffn.experts._impl.w2_fp4" in n for n in names)
+
+    moe_weights = weights.blocks[1].ffn
+    assert moe_weights is not None
+    tokens = 4
+    shortcut_src = (torch.randn((tokens, manifest.config.dim), device=device) * 0.25).to(torch.bfloat16)
+    ffn_src = (torch.randn((tokens, manifest.config.dim), device=device) * 0.25).to(torch.bfloat16)
+    scratch = LatentMoEScratch.allocate(tokens, manifest.config.dim, manifest.config.moe, device)
+    arena = ScratchArena(device, overlap=False)
+    with PreparationSession(device=device) as session:
+        op = PreparedLatentMoE(
+            moe_weights,
+            manifest.config.moe,
+            shortcut_src,
+            ffn_src,
+            scratch,
+            session=session,
+            name="test_mixed_moe",
+            routed_workspace=arena,
+            clamp_scale=manifest.config.squared_relu_tanh_clamp_scale,
+            norm_eps=manifest.config.norm_eps,
+        )
+    arena.finalize()
+    routed_out, shared_out = op(shortcut_src, ffn_src)
+    assert torch.isfinite(routed_out).all() and torch.isfinite(shared_out).all()
+
+    from safetensors import safe_open
+
+    _ = mul1_codebook_lut(device)
+    _ = hadamard_128_matrix(device)
+    latent = shortcut_src @ moe_weights.routed_expert_down_proj.t()
+    logits = shortcut_src.float() @ moe_weights.gate.float().t()
+    scores = torch.sigmoid(logits)
+    _, top_ids = torch.topk(
+        scores + moe_weights.router_biases, k=manifest.config.moe.num_experts_per_tok, dim=-1
+    )
+    sel_scores = scores.gather(1, top_ids)
+    route_w = sel_scores / sel_scores.sum(dim=-1, keepdim=True) * manifest.config.moe.routed_scale
+
+    ref_expert_out = torch.zeros(
+        (tokens, manifest.config.moe.expert_latent_dim), dtype=torch.float32, device=device
+    )
+    with safe_open(str(snap / "model.safetensors"), framework="pt", device="cpu") as f:
+        for e in range(manifest.config.moe.num_experts):
+            ep = f"model.language_model.layers.1.ffn.experts.{e}"
+            w1 = dequantize_mul1_linear(
+                f.get_tensor(f"{ep}.w1.trellis").to(device),
+                f.get_tensor(f"{ep}.w1.suh").to(device),
+                f.get_tensor(f"{ep}.w1.svh").to(device),
+                out_dtype=torch.float32,
+            )
+            w2 = dequantize_mul1_linear(
+                f.get_tensor(f"{ep}.w2.trellis").to(device),
+                f.get_tensor(f"{ep}.w2.suh").to(device),
+                f.get_tensor(f"{ep}.w2.svh").to(device),
+                out_dtype=torch.float32,
+            )
+            for t in range(tokens):
+                for slot in range(manifest.config.moe.num_experts_per_tok):
+                    if int(top_ids[t, slot].item()) == e:
+                        h = latent[t].float() @ w1.t()
+                        c = manifest.config.squared_relu_tanh_clamp_scale
+                        act = (c * torch.tanh(torch.relu(h) / c)).square()
+                        y = act @ w2.t()
+                        ref_expert_out[t] += float(route_w[t, slot].item()) * y
+    rms = torch.rsqrt(ref_expert_out.square().mean(dim=-1, keepdim=True) + manifest.config.norm_eps)
+    normed = (ref_expert_out * rms).to(torch.bfloat16) * moe_weights.routed_expert_norm
+    ref_routed = normed @ moe_weights.routed_expert_up_proj.t()
+    cos = torch.nn.functional.cosine_similarity(
+        routed_out.float().reshape(1, -1), ref_routed.float().reshape(1, -1)
+    ).item()
+    assert cos > 0.9999, f"Expected cosine > 0.9999 against dequantized EXL3 oracle, got {cos}"
+
+
+def test_host_mapped_weights_param_subtracts_embeddings_in_weights_bytes(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    ckpt_dir = _write_tiny_hf_exl3_snapshot(tmp_path / "ckpt_host_map", mixed_bits=(2, 2.5, 3))
+    ckpt = RECIPE.inspect_replacement(ckpt_dir, RECIPE.checkpoints[0])
+    assert ckpt is not None
+    base_bytes = RECIPE.weights_bytes(ckpt, 2, RECIPE.parameters)
+    host_params = replace(RECIPE.parameters, host_mapped_weights="on")
+    host_bytes = RECIPE.weights_bytes(ckpt, 2, host_params)
+    vocab_rows = ckpt.exl3_estimate.config.vocab_size + (ckpt.exl3_estimate.config.vocab_size // 2)
+    mapped_bytes = vocab_rows * ckpt.exl3_estimate.config.dim * 2
+    assert host_bytes == base_bytes - mapped_bytes
+
+
+
+def test_sm121_moe_reserve_sms_and_adaptive_width3(monkeypatch: pytest.MonkeyPatch) -> None:
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from hyperflare_recipes.recipes.mistral5.bootstrap import PreparationConfig
+    from hyperflare_recipes.recipes.mistral5.decoder import _decoder_moe_reserve_sms
+
+    cfg_d3 = PreparationConfig(parameters=RECIPE.parameters, devices=(0,))
+    assert cfg_d3.speculative_widths == (1, 2, 3, 4)
+
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _dev: SimpleNamespace(major=12, minor=1, multi_processor_count=48),
+    )
+    assert (
+        _decoder_moe_reserve_sms(
+            stream_overlap=True, mode="verify", device=torch.device("cuda:0"), collective_sms=0
+        )
+        == 0
+    )
+    assert (
+        _decoder_moe_reserve_sms(
+            stream_overlap=True, mode="verify", device=torch.device("cuda:0"), collective_sms=4
+        )
+        == 4
+    )
+
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _dev: SimpleNamespace(major=12, minor=0, multi_processor_count=70),
+    )
+    assert (
+        _decoder_moe_reserve_sms(
+            stream_overlap=True, mode="verify", device=torch.device("cuda:0"), collective_sms=0
+        )
+        == 17
+    )
+    _ = replace
+
+
+def test_draft_vocab_size_shortlist_and_weight_budget(tmp_path: Path) -> None:
+    import base64
+    from dataclasses import replace
+
+    from ignition.errors import UsageError
+    from ignition.parameters import ParameterContext
+
+    from hyperflare_recipes.recipes.mistral5.tokenizer import build_draft_vocab_shortlist
+
+    special = [{"rank": i, "token_str": f"<SPECIAL_{i}>", "is_control": True} for i in range(8)]
+    vocab = []
+    for b in range(256):
+        vocab.append({"rank": b, "token_bytes": base64.b64encode(bytes([b])).decode("ascii")})
+    for r in range(256, 504):
+        raw = f"ascii_{r}".encode("ascii") if r % 2 == 0 else f"ру_{r}".encode("utf-8")
+        vocab.append({"rank": r, "token_bytes": base64.b64encode(raw).decode("ascii")})
+    tekken_file = tmp_path / "tekken.json"
+    tekken_file.write_text(
+        json.dumps(
+            {
+                "config": {
+                    "pattern": r".+",
+                    "default_vocab_size": 512,
+                    "default_num_special_tokens": 8,
+                    "version": "v15",
+                },
+                "special_tokens": special,
+                "vocab": vocab,
+            }
+        ),
+        encoding="utf-8",
+    )
+    short_384 = build_draft_vocab_shortlist(tekken_file, 384, full_vocab_size=512)
+    assert len(short_384) == 384
+    assert short_384 == sorted(set(short_384))
+    assert short_384[:264] == list(range(264))
+
+    ckpt_dir = _write_tiny_hf_exl3_snapshot(tmp_path / "ckpt_shortlist", mixed_bits=(2, 2.5, 3))
+    ckpt = RECIPE.inspect_replacement(ckpt_dir, RECIPE.checkpoints[0])
+    assert ckpt is not None
+
+    p_full = replace(
+        RECIPE.parameters,
+        draft_quantization=replace(RECIPE.parameters.draft_quantization, draft_head_quantization="nvfp4"),
+    )
+    p_short = replace(p_full, draft_vocab_size=128)
+    assert p_short.filter_world_sizes((1, 2, 4), ParameterContext(checkpoint=ckpt)) == (1,)
+    with pytest.raises(UsageError, match="TP1"):
+        p_short.validate(ParameterContext(checkpoint=ckpt, world_size=2))
+
+    b_full = RECIPE.weights_bytes(ckpt, 1, p_full)
+    b_short = RECIPE.weights_bytes(ckpt, 1, p_short)
+    assert b_short < b_full
+
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for EXL3 MTP shortlist GPU test")
+def test_gpu_hf_exl3_mtp_draft_vocab_shortlist_projection_and_scatter(tmp_path: Path) -> None:
+    from dataclasses import replace
+    from b12x.preparation import PreparationSession
+    from ignition.preparation.scratch import ScratchArena
+    from hyperflare_recipes.components.vocabulary import WidenedQuantizedProjection
+    from hyperflare_recipes.recipes.mistral5.mtp import _lm_head_out_features
+
+    cap = torch.cuda.get_device_capability(0)
+    if cap[0] != 12:
+        pytest.skip(f"b12x SM120/SM121 required, got SM{cap[0]}{cap[1]}")
+
+    snap = _write_tiny_hf_exl3_snapshot(tmp_path / "gpu_tiny_shortlist", mixed_bits=(2, 2.5, 3))
+    manifest = inspect_mistral5_checkpoint(snap)
+    # _write_tiny_hf_exl3_snapshot uses vocab_size=256; shortlist to 128
+    assert manifest.config.vocab_size == 256
+    device = torch.device("cuda", 0)
+    weights = Mistral5Weights.load(
+        manifest,
+        device,
+        shard=TensorParallelShard(0, 1),
+        include_mtp=True,
+        draft_head_quantization="nvfp4",
+        draft_vocab_size=128,
+        gdp_quantization="mxfp8",
+    )
+    assert weights.mtp is not None
+    assert weights.mtp.draft_vocab_ids is not None
+    assert weights.mtp.draft_head is not None
+    assert tuple(weights.mtp.draft_vocab_ids.shape) == (128,)
+    assert _lm_head_out_features(weights.mtp.draft_head) == 128
+
+    rows = 2
+    hidden = torch.randn((rows, manifest.config.dim), dtype=torch.bfloat16, device=device)
+    short_logits = torch.zeros((rows, 128), dtype=torch.float32, device=device)
+    rounded = torch.zeros((rows, 128), dtype=torch.bfloat16, device=device)
+    full_logits = torch.zeros((rows, manifest.config.vocab_size), dtype=torch.float32, device=device)
+    arena = ScratchArena(device, overlap=False)
+    with PreparationSession(device=device) as session:
+        proj = WidenedQuantizedProjection(
+            hidden,
+            weights.mtp.draft_head,
+            short_logits,
+            session=session,
+            name="test_short_mtp.lm_head",
+            activation_mode="a16",
+            workspace=arena,
+            rounded=rounded,
+        )
+    arena.finalize()
+    proj(hidden)
+    full_logits.fill_(-1.0e9)
+    full_logits.index_copy_(1, weights.mtp.draft_vocab_ids, short_logits)
+    torch.cuda.synchronize()
+    assert torch.equal(full_logits[:, :128], short_logits)
+    assert torch.all(full_logits[:, 128:] == -1.0e9)
+    picked = torch.argmax(full_logits, dim=-1).cpu().tolist()
+    allowed = set(weights.mtp.draft_vocab_ids.cpu().tolist())
+    assert all(tok_id in allowed for tok_id in picked)
+    _ = replace
