@@ -118,7 +118,9 @@
   A16 vocabulary projection for MTP draft proposals while keeping exact
   BF16-to-FP32 target verification logits. Continuation rows persist GDP
   recurrent and convolution state, target partial KV pages, and two trailing
-  shifted MTP KV and index pages for prefix snapshot and restore.
+  shifted MTP KV and index pages for prefix snapshot and restore. See
+  [LocalSpark MTP](#localspark-mtp) for opt-in `--mtp-overlay` (`GlobalKVTap`)
+  and `--mtp-local-window` ring-buffer preparation.
 - **Decode Context Parallelism (DCP):** On TP2/TP4 (`--no-context-parallel` to
   disable), Sparse MQA and MTP shard KV and DSA index caches across ranks
   (logical `page_tokens = 64 * world_size`). Candidate merging exchanges
@@ -161,24 +163,28 @@
   directly for exact per-rank byte accounting without eager BF16 allocation and
   supporting uniform or per-expert mixed bitwidths (`1.5–6.0 bpw`, up to four
   bitwidth tiers per MoE layer) through `b12x` ungated `clamped_relu2`
-  (`limit=16.0`) `PreparedProjectionTrellisWeights`, alongside BF16 or EXL3
-  `mul1` MTP drafter projections. Passing `--host-mapped-weights {auto,on,off}`
-  (`auto` enables host mapping on discrete GPUs with at most 36 GiB VRAM for
-  EXL3 and `--offload-only` tiered offload; `on` enables it unconditionally;
-  `off` keeps tensors in VRAM) places replicated input embeddings, HF/EXL3
-  `lm_head` weights (native consolidated `output.weight` remains in VRAM), and
-  2D+ `PixtralVisionWeights` tensors in pinned host-mapped memory and subtracts
-  them from resident GPU weight sizing.
+  (`limit=16.0`) `PreparedProjectionTrellisWeights` without routed-expert
+  requantization (while non-expert EXL3 dense, GDP, shared-expert, MTP, and
+  Pixtral vision projections dequantize to MXFP8 or BF16 at load time),
+  alongside BF16 or EXL3 `mul1` MTP drafter projections. Passing
+  `--host-mapped-weights {auto,on,off}` (`auto` enables host mapping on discrete
+  GPUs with at most 36 GiB VRAM for EXL3 and `--offload-only` tiered offload;
+  `on` enables it unconditionally; `off` keeps tensors in VRAM) places
+  replicated input embeddings, HF/EXL3 `lm_head` weights (native consolidated
+  `output.weight` remains in VRAM), and 2D+ `PixtralVisionWeights` tensors in
+  pinned host-mapped memory and subtracts them from resident GPU weight sizing.
 - **Flags (`Mistral5Parameters`):** `--native-dense-activations`,
   `--no-stream-overlap`, `--no-context-parallel`,
   `--draft-head-quantization {nvfp4,mxfp8}`, `--draft-vocab-size TOKENS`,
   `--gdp-quantization {mxfp8}`,
-  `--enable-offload`, `--offload-only`, `--offload-extents-dir`,
-  `--offload-max-concurrency`, `--host-mapped-weights {auto,on,off}`,
-  `--steering-sidecar PATH` (see
-  [Runtime steering](#runtime-steering)), plus standard vision and speculation
-  flags (`--language-model-only`, `--image-concurrency`, `--no-mtp`,
-  `--mtp-draft-tokens`, `--speculative-token-capacity`).
+  `--mtp-overlay PATH`, `--mtp-local-window W` (see
+  [LocalSpark MTP](#localspark-mtp)), `--enable-offload`, `--offload-only`,
+  `--offload-extents-dir`, `--offload-max-concurrency`,
+  `--host-mapped-weights {auto,on,off}`,
+  `--steering-sidecar PATH` (see [Runtime steering](#runtime-steering)), plus
+  standard vision and speculation flags (`--language-model-only`,
+  `--image-concurrency`, `--no-mtp`, `--mtp-draft-tokens`,
+  `--speculative-token-capacity`).
 - **Qualification:** `nemochonk-nano` is presently qualified on single-host
   SM120 at TP1 and TP2 (text, Pixtral vision, and depth-3 MTP core export and
   live `flare run` serving), and TP1 tiered MoE offload (`--enable-offload
@@ -196,6 +202,84 @@
   unqualified (tracked in [`docs/TODO.txt`](../TODO.txt); EXL3 `mul1` SM121 TP1
   and Dual-Spark RoCE TP2 were exercised with `flashinfer#644` and
   `hyperflare-inference#1302`).
+
+## LocalSpark MTP
+
+`--mtp-overlay PATH` and `--mtp-local-window W` (`LocalSparkParameters`, both
+requiring enabled speculation with `--mtp-draft-tokens >= 1`) add two opt-in
+speculative-decoding mechanisms without modifying target backbone weights or
+default checkpoint preparation.
+
+- **MTP weight overlays and `GlobalKVTap` (`--mtp-overlay PATH`):** Loads a
+  safetensors overlay restricted to existing checkpoint `mtp_*` keys plus the
+  seven `mtp_layers.0.global_kv_tap.*` tensors (`in_norm.weight`,
+  `q_down.weight`, `q_norm.weight`, `q_up.weight`, `attn_sink`,
+  `o_down.weight`, `o_up.weight`). Validation rejects non-`mtp_` keys,
+  unrecognized `mtp_*` keys, unpaired `.qscale_weight` or `.weight_scale`
+  tensors, checkpoint shape or dtype mismatches, and non-floating-point
+  `GlobalKVTap` tensors. Overlaid tensors omit base-checkpoint provenance,
+  `mistral5.mtp_overlay_sha256` is recorded in the preparation manifest with
+  `DRAFT_WEIGHT` scope, and `reproduction_args` stores only the overlay
+  basename. When `GlobalKVTap` tensors are present (+7,353,408 replicated bytes
+  per rank and +8,192 bytes per continuation row for persisted Block 36
+  top-2,048 logical positions), each MTP draft step attends over Block 22
+  (`layers.39`) FP8 block-128 donor KV rows at Block 36 (`layers.64`) sparse
+  DSA positions with 16 NoPE heads, rank-256 query and output bottlenecks, and
+  a learned per-head virtual attention sink before `attention_norm` and
+  `shortcut_moe_pre_norm`, adding zero KV cache pages, zero extra DSA indexing,
+  and zero extra all-reduce traffic. `GlobalKVTap` requires `nemochonk-nano`'s
+  40-block `shortcut_moe=true` donor topology and replicated KV caches
+  (`--no-context-parallel` on `TP > 1`; `nemochonk-flash` and DCP-enabled
+  `TP > 1` are unsupported and rejected at validation).
+- **Local-window ring buffer MTP (`--mtp-local-window W`, `W >= 16`):**
+  Replaces paged full-context BF16 MTP KV pages and the draft DSA lightning
+  indexer (-2,494,976 replicated weight bytes per rank on Nano or -13,089,280
+  bytes on Flash; reducing 64-token page size by 73,984 bytes from 411,904 to
+  337,920 bytes on Nano and from 580,864 to 506,880 bytes on Flash, omitting
+  `draft_page_tables`) with a per-request `[W, 256]` BF16 ring buffer in
+  continuation rows (`-147,968 + 2 * align256(W * 512)` bytes per row) and
+  rollback-safe per-batch draft scratch (`MAX_LOCAL_DRAFT_DEPTH=8`). Prefix
+  snapshots preserve ring and donor state atomically with `draft_lag=1`.
+  Checkpoint MTP weights were trained with full sparse context, so long-context
+  acceptance with `--mtp-local-window` benefits from an adapted
+  `--mtp-overlay`. Non-`GlobalKVTap` overlays and `--mtp-local-window` alone do
+  not require `--no-context-parallel`.
+- **Qualification and reproduction:** CPU planning, validation, manifest,
+  contract, and snapshot checks plus SM120 Layer-2 CUDA kernel, rollback, and
+  `CUDAGraph` scratch-poisoning parity tests live in
+  `tests/mistral5/test_localspark.py`. On `nemochonk-nano`, single-host SM120
+  TP2 replicated-KV (`--no-context-parallel`) `ignition export` and live
+  `flare run` serving are `qualified` with externally supplied `mtp_`-only
+  `GlobalKVTap` overlay safetensors artifacts (external to
+  `mistralai/NemoChonk-Nano-95B-A7B-Preview@9cd610c3`; the prepared local-window
+  SM120 TP2 core is published as
+  `brandonmusic/NemoChonk-Nano-95B-LocalSpark-FLARE`) for both full sparse MQA
+  (`--mtp-overlay PATH`) and local-window `W=256`
+  (`--mtp-overlay PATH --mtp-local-window 256`):
+
+  ```sh
+  ignition export nemochonk-nano --gpus 0,1 --no-context-parallel \
+    --max-concurrency 16 --prefill-chunk-size 4096 \
+    --mtp-draft-tokens 7 --speculative-token-capacity 128 \
+    --gdp-quantization mxfp8 --draft-head-quantization mxfp8 \
+    --autotune-effort default \
+    --mtp-overlay /path/to/mtp_localspark_overlay.safetensors \
+    --mtp-local-window 256
+
+  flare run CORE --gpus 0,1 --host 127.0.0.1 --port 18120 \
+    --served-model-name NemoChonk-Nano-95B-A7B-Preview \
+    --max-concurrency 16 --mtp-draft-tokens 7 --mtp-adaptive-verification \
+    --kv-cache-extend off --scheduler-policy balanced --queue-capacity 1024
+
+  lil-bench --url http://127.0.0.1:18120 --profile standard --no-upload --no-p2pmark
+  ```
+
+  Public-checkpoint-only `--mtp-local-window` serving without an external
+  overlay, single-host SM120 TP1 and TP4 `--mtp-overlay` and
+  `--mtp-local-window` qualification on `nemochonk-nano`, DCP-enabled
+  `--mtp-local-window` serving, `nemochonk-flash` `--mtp-local-window`,
+  cross-node RoCE TP, and SM103/SM121 execution are `implemented` but
+  unqualified (tracked in [`docs/TODO.txt`](../TODO.txt)).
 
 ## Runtime steering
 

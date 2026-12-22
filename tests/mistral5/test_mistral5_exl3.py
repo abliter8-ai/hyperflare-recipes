@@ -1013,8 +1013,14 @@ def test_cpu_draft_vocab_shortlist_tekken_vs_tokenizer_json_parity_and_byte_comp
         Mistral5Parameters(draft_vocab_size=1024)
 
 
-def test_cpu_host_mapped_weights_policy_unification() -> None:
-    from hyperflare_recipes.recipes.mistral5.recipe import resolve_host_mapped_weights
+def test_cpu_host_mapped_weights_policy_unification(tmp_path: Path) -> None:
+    import inspect
+    from hyperflare_recipes.recipes.mistral5.bootstrap import _prepare_rank_body
+    from hyperflare_recipes.recipes.mistral5.recipe import (
+        LocalSparkParameters,
+        resolve_host_mapped_weights,
+    )
+    from hyperflare_recipes.recipes.mistral5.tokenizer import build_draft_vocab_shortlist
 
     assert resolve_host_mapped_weights(
         "auto",
@@ -1022,7 +1028,7 @@ def test_cpu_host_mapped_weights_policy_unification() -> None:
         tiered_enabled=True,
         offload_only=False,
         is_low_vram_discrete=True,
-        shares_resident_slabs=True,
+        unified_offload_export=True,
     ) is False
     assert resolve_host_mapped_weights(
         "auto",
@@ -1030,7 +1036,7 @@ def test_cpu_host_mapped_weights_policy_unification() -> None:
         tiered_enabled=True,
         offload_only=True,
         is_low_vram_discrete=True,
-        shares_resident_slabs=True,
+        unified_offload_export=True,
     ) is True
     assert resolve_host_mapped_weights(
         "auto",
@@ -1038,8 +1044,85 @@ def test_cpu_host_mapped_weights_policy_unification() -> None:
         tiered_enabled=False,
         offload_only=False,
         is_low_vram_discrete=True,
-        shares_resident_slabs=True,
+        unified_offload_export=True,
     ) is True
+
+    with pytest.raises(ValueError, match="host_mapped_weights"):
+        Mistral5Parameters(host_mapped_weights="invalid")
+
+    sig = inspect.signature(_prepare_rank_body)
+    assert "host_mapped_weights" in sig.parameters
+    assert "host_weight_allocator" not in _prepare_rank_body.__code__.co_names
+    assert "host_weight_allocator" not in _prepare_rank_body.__code__.co_freevars
+
+    # Sparse tokenizer.json with ID gaps (fewer BPE entries than draft_vocab_size) fails closed.
+    from hyperflare_recipes.recipes.mistral5.tokenizer import _BYTE_DECODER
+
+    byte_enc = {v: k for k, v in _BYTE_DECODER.items()}
+    added_tokens = [{"id": i, "content": f"<SPECIAL_{i}>"} for i in range(64)]
+    sparse_vocab = {byte_enc[b]: 64 + b for b in range(256)}
+    # Gap from 320..510 with one valid GPT-2 BPE token at ID 511 -> max_id+1 == 512, only 321 tokens.
+    sparse_vocab[byte_enc[ord("a")] + byte_enc[ord("b")]] = 511
+    sparse_dir = tmp_path / "sparse_tok"
+    sparse_dir.mkdir()
+    (sparse_dir / "tokenizer.json").write_text(
+        json.dumps(
+            {
+                "added_tokens": added_tokens,
+                "model": {"type": "BPE", "vocab": sparse_vocab},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="shortlist token IDs"):
+        build_draft_vocab_shortlist(sparse_dir, 384, full_vocab_size=512)
+
+    # EXL3 rejects --mtp-overlay fail-closed and accounts for --mtp-local-window indexer omission.
+    snap = tmp_path / "exl3_localspark"
+    _write_tiny_hf_exl3_snapshot(snap)
+    exl3_ckpt = RECIPE.inspect_replacement(snap, RECIPE.checkpoints[0])
+    assert exl3_ckpt is not None
+    gpu_128g = SimpleNamespace(
+        index=0,
+        capability=(12, 1),
+        integrated=True,
+        total_bytes=128 << 30,
+        free_bytes=120 << 30,
+    )
+    overlay_file = tmp_path / "dummy_overlay.safetensors"
+    overlay_file.write_bytes(b"\x02\x00\x00\x00\x00\x00\x00\x00{}")
+    overlay_params = replace(
+        RECIPE.parameters,
+        localspark=LocalSparkParameters(mtp_overlay=str(overlay_file)),
+    )
+    ctx = ParameterContext(
+        checkpoint=exl3_ckpt,
+        gpus=(gpu_128g,),
+        world_size=1,
+        root=overlay_params,
+    )
+    with pytest.raises(UsageError, match="--mtp-overlay is not supported for Mistral 5 EXL3"):
+        overlay_params.validate(ctx)
+
+    base_ctx = ParameterContext(
+        checkpoint=exl3_ckpt,
+        gpus=(gpu_128g,),
+        world_size=1,
+        root=RECIPE.parameters,
+    )
+    local_params = replace(
+        RECIPE.parameters,
+        localspark=LocalSparkParameters(mtp_local_window=64),
+    )
+    local_ctx = ParameterContext(
+        checkpoint=exl3_ckpt,
+        gpus=(gpu_128g,),
+        world_size=1,
+        root=local_params,
+    )
+    assert local_params.adjust_weights_bytes(exl3_ckpt.device_bytes, local_ctx) < (
+        RECIPE.parameters.adjust_weights_bytes(exl3_ckpt.device_bytes, base_ctx)
+    )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for EXL3 GPU loader test")

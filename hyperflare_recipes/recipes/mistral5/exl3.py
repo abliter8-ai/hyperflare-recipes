@@ -535,6 +535,7 @@ class Mistral5Exl3Bytes:
         self,
         world_size: int,
         *,
+        include_mtp_indexer: bool = True,
         draft_head_quantization: str | None = None,
         draft_vocab_size: int | None = None,
     ) -> int:
@@ -550,7 +551,7 @@ class Mistral5Exl3Bytes:
             total += 2 * cfg.dim * 2  # norm_e + norm_h
         total += mxfp8_packed_bytes(cfg.dim, (2 * cfg.dim) // world_size)  # mtp.fc
         total += cfg.dim * 2  # attention_norm
-        total += self._sparse_mqa_bytes(world_size, has_indexer=True, dsa=mtp_dsa)
+        total += self._sparse_mqa_bytes(world_size, has_indexer=include_mtp_indexer, dsa=mtp_dsa)
         total += cfg.dim * 2  # ffn_norm
         if mtp.is_moe:
             assert self.mtp_experts is not None
@@ -586,6 +587,7 @@ class Mistral5Exl3Bytes:
         world_size: int,
         *,
         include_mtp: bool = True,
+        include_mtp_indexer: bool = True,
         gdp_quantization: str | None = None,
         draft_head_quantization: str | None = None,
         draft_vocab_size: int | None = None,
@@ -597,6 +599,7 @@ class Mistral5Exl3Bytes:
         if include_mtp and self.config.mtp is not None:
             total += self.mtp_rank_bytes(
                 world_size,
+                include_mtp_indexer=include_mtp_indexer,
                 draft_head_quantization=draft_head_quantization,
                 draft_vocab_size=draft_vocab_size,
             )
@@ -2520,7 +2523,7 @@ class Mistral5HfExl3WeightLoader(DirectWeightLoader):
             ffn=ffn,
         )
 
-    def load_mtp(self, layer_idx: int = 0) -> MTPWeights:
+    def load_mtp(self, layer_idx: int = 0, *, load_indexer: bool = True) -> MTPWeights:
         from .weights import MTPWeights
 
         if self.config.mtp is None:
@@ -2547,7 +2550,7 @@ class Mistral5HfExl3WeightLoader(DirectWeightLoader):
         lp = f"mtp.layers.{layer_idx}"
         mtp_dsa = mtp.dsa if mtp.dsa is not None else self.config.dsa
         attention_norm = self._load_bf16_vector(f"{lp}.attention_norm.weight")
-        attention = self.load_sparse_mqa(f"{lp}.mixer", has_indexer=True, dsa=mtp_dsa)
+        attention = self.load_sparse_mqa(f"{lp}.mixer", has_indexer=load_indexer, dsa=mtp_dsa)
         ffn_norm = self._load_bf16_vector(f"{lp}.ffn_norm.weight")
         if mtp.is_moe:
             ffn: LatentMoEWeights | UngatedMLPWeights = self.load_latent_moe(
@@ -2583,6 +2586,8 @@ def load_hf_mistral5_weights(
     steering_sidecar: str | Path | None = None,
     tiered_packer=None,
     host_allocator: HostWeightAllocator | None = None,
+    mtp_overlay: str | Path | None = None,
+    load_mtp_indexer: bool = True,
     progress=None,
 ) -> Mistral5Weights:
     """Load complete rank-local ``Mistral5Weights`` from a Hugging Face / EXL3 NemoChonk snapshot."""
@@ -2592,6 +2597,8 @@ def load_hf_mistral5_weights(
         raise ValueError("Mistral 5 EXL3 checkpoints require prepare_b12x_moe=True")
     if tiered_packer is not None:
         raise UsageError("--enable-offload is not supported for Mistral 5 EXL3 checkpoints")
+    if mtp_overlay is not None:
+        raise UsageError("--mtp-overlay is not supported for Mistral 5 EXL3 checkpoints")
     load_mtp = bool(include_mtp and manifest.config.mtp is not None)
     before = allocated_tensor_bytes(device)
     with Mistral5HfExl3WeightLoader(
@@ -2621,7 +2628,7 @@ def load_hf_mistral5_weights(
         blocks = tuple(loaded_blocks)
         with transient_storage_context(active_core_storage()):
             try:
-                mtp = loader.load_mtp(0) if load_mtp else None
+                mtp = loader.load_mtp(0, load_indexer=load_mtp_indexer) if load_mtp else None
             finally:
                 loader._exl3_cache.clear()
         if mtp is not None and (draft_head_quantization is not None or draft_vocab_size is not None):

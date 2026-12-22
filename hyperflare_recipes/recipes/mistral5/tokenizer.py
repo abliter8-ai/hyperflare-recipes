@@ -379,4 +379,9 @@ def build_draft_vocab_shortlist(
     selected.extend(ascii_ids[:ascii_take])
     selected.extend(non_ascii_ids[:non_ascii_take])
     selected.sort()
+    if len(selected) != draft_vocab_size:
+        raise ValueError(
+            f"Requested draft_vocab_size={draft_vocab_size}, but tokenizer yielded "
+            f"{len(selected)} shortlist token IDs"
+        )
     return selected
