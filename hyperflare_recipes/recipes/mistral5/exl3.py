@@ -2588,6 +2588,7 @@ def load_hf_mistral5_weights(
     host_allocator: HostWeightAllocator | None = None,
     mtp_overlay: str | Path | None = None,
     load_mtp_indexer: bool = True,
+    core_storage=None,
     progress=None,
 ) -> Mistral5Weights:
     """Load complete rank-local ``Mistral5Weights`` from a Hugging Face / EXL3 NemoChonk snapshot."""
@@ -2600,6 +2601,7 @@ def load_hf_mistral5_weights(
     if mtp_overlay is not None:
         raise UsageError("--mtp-overlay is not supported for Mistral 5 EXL3 checkpoints")
     load_mtp = bool(include_mtp and manifest.config.mtp is not None)
+    transient_storage = active_core_storage() if core_storage is None else core_storage
     before = allocated_tensor_bytes(device)
     with Mistral5HfExl3WeightLoader(
         manifest,
@@ -2609,7 +2611,7 @@ def load_hf_mistral5_weights(
         host_allocator=host_allocator,
         progress=progress,
     ) as loader:
-        with transient_storage_context(active_core_storage()):
+        with transient_storage_context(transient_storage):
             try:
                 embedding = loader.load_embeddings()
                 readout_logit, norm = loader.load_readout()
@@ -2618,7 +2620,7 @@ def load_hf_mistral5_weights(
                 loader._exl3_cache.clear()
         loaded_blocks = []
         for block in manifest.config.blocks:
-            with transient_storage_context(active_core_storage()):
+            with transient_storage_context(transient_storage):
                 try:
                     loaded_blocks.append(
                         loader.load_block(block.block_idx, gdp_quantization=gdp_quantization)
@@ -2626,22 +2628,24 @@ def load_hf_mistral5_weights(
                 finally:
                     loader._exl3_cache.clear()
         blocks = tuple(loaded_blocks)
-        with transient_storage_context(active_core_storage()):
-            try:
-                mtp = loader.load_mtp(0, load_indexer=load_mtp_indexer) if load_mtp else None
-            finally:
-                loader._exl3_cache.clear()
-        if mtp is not None and (draft_head_quantization is not None or draft_vocab_size is not None):
-            with transient_storage_context(active_core_storage()):
-                mtp = _attach_mtp_draft_head(
-                    mtp,
-                    lm_head,
-                    snapshot=manifest.snapshot,
-                    shard=shard,
-                    full_vocab_size=manifest.config.vocab_size,
-                    draft_head_quantization=draft_head_quantization,
-                    draft_vocab_size=draft_vocab_size,
-                )
+        if load_mtp:
+            with transient_storage_context(transient_storage):
+                try:
+                    mtp = loader.load_mtp(0, load_indexer=load_mtp_indexer)
+                finally:
+                    loader._exl3_cache.clear()
+                if draft_head_quantization is not None or draft_vocab_size is not None:
+                    mtp = _attach_mtp_draft_head(
+                        mtp,
+                        lm_head,
+                        snapshot=manifest.snapshot,
+                        shard=shard,
+                        full_vocab_size=manifest.config.vocab_size,
+                        draft_head_quantization=draft_head_quantization,
+                        draft_vocab_size=draft_vocab_size,
+                    )
+        else:
+            mtp = None
     steering = (
         SteeringSidecarV2.load(
             steering_sidecar,

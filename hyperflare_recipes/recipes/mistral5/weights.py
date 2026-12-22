@@ -21,6 +21,7 @@ from hyperflare_recipes.components.weights import (
     _aligned_range,
     prepare_experts_weights,
     quantize_bf16_linear_as_mxfp8,
+    transient_storage_context,
 )
 from ignition.preparation.checkpoint import (
     CheckpointError,
@@ -345,9 +346,9 @@ class LatentMoEWeights:
     shortcut_norm: torch.Tensor | None
     gate: torch.Tensor
     router_biases: torch.Tensor | None
-    routed_expert_down_proj: torch.Tensor
+    routed_expert_down_proj: MXFP8LinearWeight | torch.Tensor
     routed_expert_norm: torch.Tensor
-    routed_expert_up_proj: torch.Tensor
+    routed_expert_up_proj: MXFP8LinearWeight | torch.Tensor
     experts: PreparedExperts | RoutedMXFP4Weights | OffloadedLayerScales
     shared_experts: UngatedMLPWeights
     expert_trellis: object | None = None
@@ -513,6 +514,7 @@ class Mistral5Weights:
         host_allocator: HostWeightAllocator | None = None,
         mtp_overlay: str | Path | None = None,
         load_mtp_indexer: bool = True,
+        core_storage=None,
         progress=None,
     ) -> Mistral5Weights:
         if draft_head_quantization not in (None, "nvfp4", "mxfp8"):
@@ -538,7 +540,7 @@ class Mistral5Weights:
                     f"draft_vocab_size must be a multiple of 128 in [128, {manifest.config.vocab_size}), "
                     f"got {draft_vocab_size!r}"
                 )
-        if manifest.config.is_hf_layout:
+        if getattr(manifest.config, "is_hf_layout", False):
             from .exl3 import load_hf_mistral5_weights
 
             return load_hf_mistral5_weights(
@@ -555,6 +557,7 @@ class Mistral5Weights:
                 host_allocator=host_allocator,
                 mtp_overlay=mtp_overlay,
                 load_mtp_indexer=load_mtp_indexer,
+                core_storage=core_storage,
                 progress=progress,
             )
         before = allocated_tensor_bytes(device)
@@ -568,45 +571,71 @@ class Mistral5Weights:
             load_mtp_indexer=load_mtp_indexer,
             progress=progress,
         ) as loader:
-            embedding = loader.load_embeddings()
-            readout_logit, norm = loader.load_readout()
-            lm_head = loader.load_lm_head()
+            with transient_storage_context(core_storage):
+                embedding = loader.load_embeddings()
+                readout_logit, norm = loader.load_readout()
+                lm_head = loader.load_lm_head()
+            # Group 4 MoE blocks per transient scope to bound repacking scratch without per-block MemPool churn.
+            block_groups: list[list[FusedBlockSpec]] = []
+            current_group: list[FusedBlockSpec] = []
+            moe_in_group = 0
+            for block in manifest.config.blocks:
+                current_group.append(block)
+                if block.is_moe:
+                    moe_in_group += 1
+                    if moe_in_group >= 4:
+                        block_groups.append(current_group)
+                        current_group = []
+                        moe_in_group = 0
+            if current_group:
+                block_groups.append(current_group)
             loaded_blocks: list[BlockWeights] = []
             moe_layer_idx = 0
-            for block in manifest.config.blocks:
-                loaded_blocks.append(
-                    loader.load_block(
-                        block.block_idx,
-                        prepare_b12x=prepare_b12x_moe,
-                        gdp_quantization=gdp_quantization,
-                        tiered_packer=tiered_packer if block.is_moe else None,
-                        moe_layer_idx=moe_layer_idx if block.is_moe else None,
-                    )
-                )
-                if block.is_moe:
-                    moe_layer_idx += 1
+            for block_group in block_groups:
+                with transient_storage_context(core_storage):
+                    for block in block_group:
+                        loaded_blocks.append(
+                            loader.load_block(
+                                block.block_idx,
+                                prepare_b12x=prepare_b12x_moe,
+                                gdp_quantization=gdp_quantization,
+                                tiered_packer=tiered_packer if block.is_moe else None,
+                                moe_layer_idx=moe_layer_idx if block.is_moe else None,
+                            )
+                        )
+                        if block.is_moe:
+                            moe_layer_idx += 1
             blocks = tuple(loaded_blocks)
-            mtp = (
-                loader.load_mtp(
-                    0,
-                    prepare_b12x=prepare_b12x_moe,
-                    tiered_packer=tiered_packer if (manifest.config.mtp is not None and manifest.config.mtp.is_moe) else None,
-                    moe_layer_idx=moe_layer_idx if (tiered_packer is not None and manifest.config.mtp is not None and manifest.config.mtp.is_moe) else None,
-                    load_indexer=load_mtp_indexer,
-                )
-                if load_mtp
-                else None
-            )
-            if mtp is not None and (draft_head_quantization is not None or draft_vocab_size is not None):
-                mtp = _attach_mtp_draft_head(
-                    mtp,
-                    lm_head,
-                    snapshot=manifest.snapshot,
-                    shard=shard,
-                    full_vocab_size=manifest.config.vocab_size,
-                    draft_head_quantization=draft_head_quantization,
-                    draft_vocab_size=draft_vocab_size,
-                )
+            if load_mtp:
+                with transient_storage_context(core_storage):
+                    mtp = loader.load_mtp(
+                        0,
+                        prepare_b12x=prepare_b12x_moe,
+                        tiered_packer=tiered_packer if (manifest.config.mtp is not None and manifest.config.mtp.is_moe) else None,
+                        moe_layer_idx=moe_layer_idx if (tiered_packer is not None and manifest.config.mtp is not None and manifest.config.mtp.is_moe) else None,
+                        load_indexer=load_mtp_indexer,
+                    )
+                    if draft_vocab_size is not None:
+                        mtp = _attach_mtp_draft_head(
+                            mtp,
+                            lm_head,
+                            snapshot=manifest.snapshot,
+                            shard=shard,
+                            full_vocab_size=manifest.config.vocab_size,
+                            draft_head_quantization=draft_head_quantization,
+                            draft_vocab_size=draft_vocab_size,
+                        )
+                    elif draft_head_quantization is not None:
+                        mtp = replace(
+                            mtp,
+                            draft_head=_quantize_draft_head(
+                                lm_head,
+                                draft_head_quantization,
+                                norm_weight=mtp.norm,
+                            ),
+                        )
+            else:
+                mtp = None
         steering = (
             SteeringSidecarV2.load(
                 steering_sidecar,
