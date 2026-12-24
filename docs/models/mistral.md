@@ -58,7 +58,12 @@
     MTP, and vision-adapter linears are BF16 (no `quantization` section).
   A 3-stream static-logit wide residual connects sublayers. Target Sparse MQA KV
   caches use FP8 E4M3 with block-128 scales and planar FP8 DSA index keys.
-  Output logits accumulate in FP32 (`unemb_logits_in_fp32=true`). In default
+  Output logits accumulate in FP32 (`unemb_logits_in_fp32=true`). Passing
+  `--lm-head-quantization bf12` (SM120/SM121 only; qualified on single-host
+  SM120 `nemochonk-nano` at TP1 and TP2; `nemochonk-flash` and SM121 remain
+  unqualified) losslessly packs the BF16 `lm_head` into b12x BF12 + CSR
+  storage at load time (preserving exact BF16 weight values while reducing
+  resident `lm_head` storage by ~380 MiB / `world_size` on Nano). In default
   `auto` activation mode, dense MXFP8 projections across the backbone and MTP
   drafter use A16 kernels below 29 tokens on SM120 (below 10 tokens on SM121)
   and quantized MXFP8 activations at or above 29 tokens on SM120 (at or above
@@ -70,12 +75,10 @@
   projections to packed MXFP8 at load time on topologies with 128-aligned
   per-rank GDP dimensions (TP1/TP2/TP4 on Nano and TP1/TP2/TP4 on Flash;
   rejected at TP8 where per-rank `wo` columns are not 128-aligned), keeping
-  `w_decay_beta`,
-  `conv1d`, `A_log`, `dt_bias`, and `o_norm` in native BF16/FP32, using the same
-  29-token (SM120) / 10-token (SM121) `auto` A16/quantized cutoff and fusing
-  `PreparedGatedRMSNorm` into
-  MXFP8 `wo` without storing BF16 gated intermediates when fused MXFP8
-  activations are active.
+  `w_decay_beta`, `conv1d`, `A_log`, `dt_bias`, and `o_norm` in native
+  BF16/FP32, using the same 29-token (SM120) / 10-token (SM121) `auto`
+  A16/quantized cutoff and fusing `PreparedGatedRMSNorm` into MXFP8 `wo` without
+  storing BF16 gated intermediates when fused MXFP8 activations are active.
 - **Stream overlap and collectives:** By default (`stream_overlap=true`),
   multi-rank (`TP > 1`) Shortcut MoE blocks launch routed experts on a
   dedicated side stream concurrently with the paired mixer and shared-expert TP
@@ -207,7 +210,7 @@
   `--packed-prefill`, `--no-stream-overlap`, `--no-context-parallel`,
   `--mixed-prefill`,
   `--draft-head-quantization {nvfp4,mxfp8}`, `--draft-vocab-size TOKENS`,
-  `--gdp-quantization {mxfp8}`,
+  `--gdp-quantization {mxfp8}`, `--lm-head-quantization {bf12}`,
   `--mtp-overlay PATH`, `--mtp-local-window W` (see
   [LocalSpark MTP](#localspark-mtp)), `--enable-offload`, `--offload-only`,
   `--offload-extents-dir`, `--offload-max-concurrency`,

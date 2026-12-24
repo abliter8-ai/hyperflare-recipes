@@ -1325,3 +1325,180 @@ def test_cpu_flash_exl3_served_name_remote_bitrate_and_hf_vision_loaders(tmp_pat
     ref_vis = ReferencePixtralVisionModel.from_checkpoint(vis_dir, "cpu")
     assert "vision_language_adapter.w_in.weight" in ref_vis.tensors
     assert ref_vis.tensors["vision_language_adapter.w_in.weight"].shape == (128, 128)
+
+
+def test_exl3_rejects_bf12_lm_head_and_native_bf12_composes_draft_vocab_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """EXL3 rejects --lm-head-quantization bf12 fail-closed; native bf12 composes with --draft-vocab-size."""
+    from contextlib import contextmanager
+    from dataclasses import dataclass
+
+    from hyperflare_recipes.components import bf12_csr
+    from hyperflare_recipes.recipes.mistral5 import tokenizer as tok_mod
+    from hyperflare_recipes.recipes.mistral5 import weights as wmod
+    from hyperflare_recipes.recipes.mistral5.bootstrap import PreparationConfig
+    from hyperflare_recipes.recipes.mistral5.recipe import LMHeadQuantizationParameters
+
+    snap = _write_tiny_hf_exl3_snapshot(tmp_path / "exl3_bf12_guard")
+    nano_base = next(c for c in RECIPE.checkpoints if c.alias == "nemochonk-nano")
+    exl3_cp = RECIPE.inspect_replacement(snap, nano_base)
+    assert exl3_cp is not None
+
+    params_bf12 = replace(
+        RECIPE.parameters,
+        lm_head_quantization=LMHeadQuantizationParameters(lm_head_quantization="bf12"),
+    )
+    ctx = ParameterContext(
+        checkpoint=exl3_cp,
+        world_size=1,
+        gpus=(SimpleNamespace(capability=(12, 0), total_bytes=128 << 30, free_bytes=120 << 30),),
+        root=params_bf12,
+    )
+    with pytest.raises(UsageError, match="--lm-head-quantization is not supported for Mistral 5 EXL3"):
+        params_bf12.validate(ctx)
+    with pytest.raises(ValueError, match="--lm-head-quantization is not supported for Mistral 5 EXL3"):
+        PreparationConfig(parameters=params_bf12, is_exl3=True)
+
+    manifest = inspect_mistral5_checkpoint(snap)
+    with pytest.raises(ValueError, match="lm_head_quantization is not supported for HF/EXL3"):
+        Mistral5Weights.load(manifest, "cpu", include_mtp=False, lm_head_quantization="bf12")
+
+    # Native checkpoint: lm_head_quantization='bf12' + draft_vocab_size slices raw_lm_head
+    # inside the head transient scope before pack_bf12_csr_head, with and without draft_head_quantization.
+    events: list[str] = []
+
+    class _FakeCoreStorage:
+        @contextmanager
+        def transient(self):
+            events.append("transient_enter")
+            try:
+                yield
+            finally:
+                events.append("transient_exit")
+
+    @dataclass(frozen=True)
+    class _FakeMTP:
+        norm: torch.Tensor
+        draft_head: object | None = None
+        draft_vocab_ids: torch.Tensor | None = None
+
+    raw_rows = torch.arange(256 * 8, dtype=torch.bfloat16).view(256, 8)
+    fake_packed = object()
+
+    class _FakeLoader:
+        def __init__(self, manifest, device, *, shard, include_mtp, host_allocator, mtp_overlay=None, load_mtp_indexer=True, progress=None):
+            self.device = device
+            self.mapped_host_bytes = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return None
+
+        def load_embeddings(self):
+            return torch.zeros((256, 8), dtype=torch.bfloat16)
+
+        def load_readout(self):
+            return torch.zeros((3,), dtype=torch.float32), torch.ones((8,), dtype=torch.bfloat16)
+
+        def load_lm_head(self, *, temporary: bool = False):
+            events.append(f"load_lm_head(temporary={temporary})")
+            return raw_rows.clone()
+
+        def load_tensor(self, name: str, *, temporary: bool = False):
+            events.append(f"load_tensor({name},temporary={temporary})")
+            return torch.ones((8,), dtype=torch.bfloat16)
+
+        def load_block(self, block_idx, **kwargs):
+            events.append(f"load_block({block_idx})")
+            return SimpleNamespace(block_idx=block_idx)
+
+        def load_mtp(self, idx, **kwargs):
+            events.append(f"load_mtp({idx})")
+            return _FakeMTP(norm=torch.ones((8,), dtype=torch.bfloat16))
+
+    shortlist = list(range(0, 256, 2))  # 128 ids
+    monkeypatch.setattr(wmod, "allocated_tensor_bytes", lambda _device: 0)
+    monkeypatch.setattr(wmod, "Mistral5WeightLoader", _FakeLoader)
+    monkeypatch.setattr(tok_mod, "build_draft_vocab_shortlist", lambda _snap, size, *, full_vocab_size: shortlist[:size])
+    monkeypatch.setattr(bf12_csr, "pack_bf12_csr_head", lambda raw, *, group=None: (events.append("pack_bf12"), fake_packed)[1])
+
+    native_manifest = SimpleNamespace(
+        snapshot=tmp_path,
+        config=SimpleNamespace(
+            vocab_size=256,
+            blocks=(SimpleNamespace(block_idx=0, is_moe=False),),
+            mtp=SimpleNamespace(num_layers=1, is_moe=False),
+        ),
+    )
+
+    loaded_bf16_short = wmod.Mistral5Weights.load(
+        native_manifest,
+        torch.device("cpu"),
+        shard=TensorParallelShard(0, 1),
+        include_mtp=True,
+        draft_vocab_size=128,
+        lm_head_quantization="bf12",
+        core_storage=_FakeCoreStorage(),
+    )
+    assert loaded_bf16_short.lm_head is fake_packed
+    assert loaded_bf16_short.mtp is not None
+    assert loaded_bf16_short.mtp.draft_vocab_ids is not None
+    assert loaded_bf16_short.mtp.draft_vocab_ids.tolist() == shortlist
+    assert isinstance(loaded_bf16_short.mtp.draft_head, torch.Tensor)
+    assert torch.equal(loaded_bf16_short.mtp.draft_head, raw_rows[shortlist])
+    assert events == [
+        "transient_enter",
+        "load_lm_head(temporary=True)",
+        "pack_bf12",
+        "transient_exit",
+        "transient_enter",
+        "load_block(0)",
+        "transient_exit",
+        "transient_enter",
+        "load_mtp(0)",
+        "transient_exit",
+    ]
+
+    events.clear()
+    quant_shapes: list[tuple[int, ...]] = []
+    fake_quant = object()
+
+    def _fake_quant(raw, fmt, *, norm_weight=None):
+        events.append(f"quant_draft({fmt})")
+        quant_shapes.append(tuple(raw.shape))
+        return fake_quant
+
+    monkeypatch.setattr(wmod, "_quantize_draft_head", _fake_quant)
+    loaded_q_short = wmod.Mistral5Weights.load(
+        native_manifest,
+        torch.device("cpu"),
+        shard=TensorParallelShard(0, 1),
+        include_mtp=True,
+        draft_head_quantization="nvfp4",
+        draft_vocab_size=128,
+        lm_head_quantization="bf12",
+        core_storage=_FakeCoreStorage(),
+    )
+    assert loaded_q_short.lm_head is fake_packed
+    assert loaded_q_short.mtp is not None
+    assert loaded_q_short.mtp.draft_head is fake_quant
+    assert loaded_q_short.mtp.draft_vocab_ids is not None
+    assert loaded_q_short.mtp.draft_vocab_ids.tolist() == shortlist
+    assert quant_shapes == [(128, 8)]
+    assert events == [
+        "transient_enter",
+        "load_lm_head(temporary=True)",
+        "load_tensor(mtp_norm.weight,temporary=True)",
+        "quant_draft(nvfp4)",
+        "pack_bf12",
+        "transient_exit",
+        "transient_enter",
+        "load_block(0)",
+        "transient_exit",
+        "transient_enter",
+        "load_mtp(0)",
+        "transient_exit",
+    ]

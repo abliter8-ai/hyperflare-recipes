@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import gc
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -424,6 +425,43 @@ def _quantize_draft_head(
     raise ValueError(f"draft_head_quantization must be None, 'nvfp4', or 'mxfp8', got {fmt!r}")
 
 
+def _build_shortlisted_mtp_draft_head(
+    lm_head: torch.Tensor,
+    *,
+    norm_weight: torch.Tensor | None,
+    snapshot: Path,
+    shard: TensorParallelShard,
+    full_vocab_size: int,
+    draft_head_quantization: str | None,
+    draft_vocab_size: int,
+) -> tuple[object, torch.Tensor]:
+    if shard.world_size != 1:
+        raise ValueError("--draft-vocab-size requires world_size == 1")
+    from .tokenizer import build_draft_vocab_shortlist
+
+    short_list = build_draft_vocab_shortlist(
+        snapshot,
+        draft_vocab_size,
+        full_vocab_size=full_vocab_size,
+    )
+    tmp_ids = torch.tensor(short_list, dtype=torch.int64, device=lm_head.device).contiguous()
+    short_ids = persistent_copy(tmp_ids)
+    del tmp_ids
+    record_numeric_tensor(short_ids)
+    sliced_head = lm_head.index_select(0, short_ids)
+    if draft_head_quantization is not None:
+        draft_head: object = _quantize_draft_head(
+            sliced_head,
+            draft_head_quantization,
+            norm_weight=norm_weight,
+        )
+    else:
+        draft_head = persistent_copy(sliced_head.contiguous())
+        record_numeric_tensor(draft_head)
+    del sliced_head
+    return draft_head, short_ids
+
+
 def _attach_mtp_draft_head(
     mtp: MTPWeights,
     lm_head: torch.Tensor,
@@ -443,30 +481,15 @@ def _attach_mtp_draft_head(
                 norm_weight=mtp.norm,
             ),
         )
-    if shard.world_size != 1:
-        raise ValueError("--draft-vocab-size requires world_size == 1")
-    from .tokenizer import build_draft_vocab_shortlist
-
-    short_list = build_draft_vocab_shortlist(
-        snapshot,
-        draft_vocab_size,
+    draft_head, short_ids = _build_shortlisted_mtp_draft_head(
+        lm_head,
+        norm_weight=mtp.norm,
+        snapshot=snapshot,
+        shard=shard,
         full_vocab_size=full_vocab_size,
+        draft_head_quantization=draft_head_quantization,
+        draft_vocab_size=draft_vocab_size,
     )
-    short_ids = persistent_copy(
-        torch.tensor(short_list, dtype=torch.int64, device=lm_head.device).contiguous()
-    )
-    record_numeric_tensor(short_ids)
-    sliced_head = lm_head.index_select(0, short_ids)
-    if draft_head_quantization is not None:
-        draft_head = _quantize_draft_head(
-            sliced_head,
-            draft_head_quantization,
-            norm_weight=mtp.norm,
-        )
-    else:
-        draft_head = persistent_copy(sliced_head.contiguous())
-        record_numeric_tensor(draft_head)
-    del sliced_head
     return replace(mtp, draft_head=draft_head, draft_vocab_ids=short_ids)
 
 
@@ -490,7 +513,7 @@ class Mistral5Weights:
     embedding: torch.Tensor
     readout_logit: torch.Tensor
     norm: torch.Tensor
-    lm_head: torch.Tensor
+    lm_head: torch.Tensor | object
     blocks: tuple[BlockWeights, ...]
     mtp: MTPWeights | None
     allocated_bytes: int
@@ -509,12 +532,14 @@ class Mistral5Weights:
         draft_head_quantization: str | None = None,
         draft_vocab_size: int | None = None,
         gdp_quantization: str | None = None,
+        lm_head_quantization: str | None = None,
         steering_sidecar: str | Path | None = None,
         tiered_packer: TieredExpertExtentPacker | None = None,
         host_allocator: HostWeightAllocator | None = None,
         mtp_overlay: str | Path | None = None,
         load_mtp_indexer: bool = True,
         core_storage=None,
+        group: torch.distributed.ProcessGroup | None = None,
         progress=None,
     ) -> Mistral5Weights:
         if draft_head_quantization not in (None, "nvfp4", "mxfp8"):
@@ -523,6 +548,10 @@ class Mistral5Weights:
             )
         if gdp_quantization not in (None, "mxfp8"):
             raise ValueError(f"gdp_quantization must be None or 'mxfp8', got {gdp_quantization!r}")
+        if lm_head_quantization not in (None, "bf12"):
+            raise ValueError(
+                f"lm_head_quantization must be None or 'bf12', got {lm_head_quantization!r}"
+            )
         load_mtp = bool(include_mtp and manifest.config.mtp is not None)
         if draft_head_quantization is not None and not load_mtp:
             raise ValueError("draft_head_quantization requires include_mtp=True and an MTP-enabled config")
@@ -541,6 +570,10 @@ class Mistral5Weights:
                     f"got {draft_vocab_size!r}"
                 )
         if getattr(manifest.config, "is_hf_layout", False):
+            if lm_head_quantization is not None:
+                raise ValueError(
+                    "lm_head_quantization is not supported for HF/EXL3 Mistral 5 checkpoints"
+                )
             from .exl3 import load_hf_mistral5_weights
 
             return load_hf_mistral5_weights(
@@ -571,10 +604,48 @@ class Mistral5Weights:
             load_mtp_indexer=load_mtp_indexer,
             progress=progress,
         ) as loader:
+            draft_head: object | None = None
+            draft_vocab_ids: torch.Tensor | None = None
             with transient_storage_context(core_storage):
                 embedding = loader.load_embeddings()
                 readout_logit, norm = loader.load_readout()
-                lm_head = loader.load_lm_head()
+                if lm_head_quantization == "bf12":
+                    from hyperflare_recipes.components.bf12_csr import pack_bf12_csr_head
+
+                    raw_lm_head = loader.load_lm_head(temporary=True)
+                    if load_mtp and draft_vocab_size is not None:
+                        mtp_norm = (
+                            loader.load_tensor("mtp_norm.weight", temporary=True)
+                            if draft_head_quantization is not None
+                            else None
+                        )
+                        draft_head, draft_vocab_ids = _build_shortlisted_mtp_draft_head(
+                            raw_lm_head,
+                            norm_weight=mtp_norm,
+                            snapshot=manifest.snapshot,
+                            shard=shard,
+                            full_vocab_size=manifest.config.vocab_size,
+                            draft_head_quantization=draft_head_quantization,
+                            draft_vocab_size=draft_vocab_size,
+                        )
+                        del mtp_norm
+                    elif load_mtp and draft_head_quantization is not None:
+                        mtp_norm = loader.load_tensor("mtp_norm.weight", temporary=True)
+                        draft_head = _quantize_draft_head(
+                            raw_lm_head,
+                            draft_head_quantization,
+                            norm_weight=mtp_norm,
+                        )
+                        del mtp_norm
+                    lm_head: torch.Tensor | object = pack_bf12_csr_head(
+                        raw_lm_head, group=group if shard.world_size > 1 else None
+                    )
+                    del raw_lm_head
+                else:
+                    lm_head = loader.load_lm_head()
+            if lm_head_quantization == "bf12" and torch.device(device).type == "cuda":
+                gc.collect()
+                torch.cuda.empty_cache()
             # Group 4 MoE blocks per transient scope to bound repacking scratch without per-block MemPool churn.
             block_groups: list[list[FusedBlockSpec]] = []
             current_group: list[FusedBlockSpec] = []
@@ -615,7 +686,15 @@ class Mistral5Weights:
                         moe_layer_idx=moe_layer_idx if (tiered_packer is not None and manifest.config.mtp is not None and manifest.config.mtp.is_moe) else None,
                         load_indexer=load_mtp_indexer,
                     )
-                    if draft_vocab_size is not None:
+                    if draft_vocab_ids is not None:
+                        mtp = replace(
+                            mtp,
+                            draft_head=draft_head,
+                            draft_vocab_ids=draft_vocab_ids,
+                        )
+                    elif draft_head is not None:
+                        mtp = replace(mtp, draft_head=draft_head)
+                    elif draft_vocab_size is not None:
                         mtp = _attach_mtp_draft_head(
                             mtp,
                             lm_head,

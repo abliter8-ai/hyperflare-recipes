@@ -1504,6 +1504,9 @@ def _lm_head_device(lm_head: object) -> torch.device:
     """Return device for a BF16 tensor or packed b12x vocabulary head."""
     if isinstance(lm_head, torch.Tensor):
         return lm_head.device
+    packed_dense = getattr(lm_head, "packed_dense", None)
+    if isinstance(packed_dense, torch.Tensor):
+        return packed_dense.device
     values = getattr(lm_head, "values", None)
     if isinstance(values, torch.Tensor):
         return values.device
@@ -1877,15 +1880,32 @@ class _MTPLane(_MTPCacheWriteLane):
             else:
                 self.logits = torch.zeros((rows, head_vocab), dtype=logits_dtype, device=device)
                 proj_target = self.logits
+            from hyperflare_recipes.components.bf12_csr import (
+                BF12CSRProjection,
+                is_bf12_csr_weight,
+            )
+
             if isinstance(lm_head, torch.Tensor):
-                self.lm_head_proj: UnquantizedProjection | QuantizedProjection | WidenedQuantizedProjection | None = (
-                    UnquantizedProjection(
-                        self.output_hidden,
-                        lm_head,
-                        proj_target,
-                        session=session,
-                        name=f"{name}.lm_head",
-                    )
+                self.lm_head_proj: (
+                    UnquantizedProjection
+                    | BF12CSRProjection
+                    | QuantizedProjection
+                    | WidenedQuantizedProjection
+                    | None
+                ) = UnquantizedProjection(
+                    self.output_hidden,
+                    lm_head,
+                    proj_target,
+                    session=session,
+                    name=f"{name}.lm_head",
+                )
+            elif is_bf12_csr_weight(lm_head):
+                self.lm_head_proj = BF12CSRProjection(
+                    self.output_hidden,
+                    lm_head,
+                    proj_target,
+                    session=session,
+                    name=f"{name}.lm_head",
                 )
             elif logits_dtype == torch.float32:
                 self.logits_rounded = torch.zeros((rows, head_vocab), dtype=torch.bfloat16, device=device)
