@@ -45,10 +45,13 @@ def test_dual_nvfp4_decode_default_and_identity_separation() -> None:
         )
     )
 
-    t0, _, i0 = _preparation_identities({}, [], base_cfg, rank=0, world_size=2)
-    t1, _, i1 = _preparation_identities({}, [], dual_cfg, rank=0, world_size=2)
-    t2, _, i2 = _preparation_identities({}, [], mxfp8_cfg, rank=0, world_size=2)
+    t0, ns0, i0 = _preparation_identities({"dim": 3072}, ["h0"], base_cfg, 2)
+    t1, ns1, i1 = _preparation_identities({"dim": 3072}, ["h0"], dual_cfg, 2)
+    t2, ns2, i2 = _preparation_identities({"dim": 3072}, ["h0"], mxfp8_cfg, 2)
 
+    assert ns0 == {}
+    assert ns1 == {"dual_nvfp4_decode": True}
+    assert ns2 == {"dual_nvfp4_decode": True, "lm_head_quantization": "mxfp8"}
     assert len({t0, t1, t2}) == 3
     assert len({i0, i1, i2}) == 3
 
