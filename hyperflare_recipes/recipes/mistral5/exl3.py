@@ -2582,6 +2582,7 @@ def load_hf_mistral5_weights(
     prepare_b12x_moe: bool = True,
     draft_head_quantization: str | None = None,
     draft_vocab_size: int | None = None,
+    lm_head_quantization: str | None = None,
     gdp_quantization: str | None = None,
     steering_sidecar: str | Path | None = None,
     tiered_packer=None,
@@ -2592,7 +2593,14 @@ def load_hf_mistral5_weights(
     progress=None,
 ) -> Mistral5Weights:
     """Load complete rank-local ``Mistral5Weights`` from a Hugging Face / EXL3 NemoChonk snapshot."""
-    from .weights import Mistral5Weights, _attach_mtp_draft_head
+    from .weights import Mistral5Weights, _attach_mtp_draft_head, _quantize_draft_head
+
+    if lm_head_quantization == "bf12":
+        raise UsageError("--lm-head-quantization bf12 is not supported for Mistral 5 EXL3 checkpoints")
+    if lm_head_quantization not in (None, "mxfp8", "nvfp4"):
+        raise ValueError(
+            f"lm_head_quantization must be None, 'mxfp8', or 'nvfp4' for Mistral 5 EXL3 checkpoints, got {lm_head_quantization!r}"
+        )
 
     if not prepare_b12x_moe:
         raise ValueError("Mistral 5 EXL3 checkpoints require prepare_b12x_moe=True")
@@ -2646,6 +2654,12 @@ def load_hf_mistral5_weights(
                     )
         else:
             mtp = None
+    if lm_head_quantization in ("mxfp8", "nvfp4"):
+        lm_head = _quantize_draft_head(
+            lm_head.contiguous(),
+            lm_head_quantization,
+            norm_weight=norm,
+        )
     steering = (
         SteeringSidecarV2.load(
             steering_sidecar,
