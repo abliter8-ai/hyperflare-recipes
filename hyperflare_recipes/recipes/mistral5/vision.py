@@ -27,7 +27,6 @@ from hyperflare_recipes.components.varlen_attention import PreparedVarlenAttenti
 from hyperflare_recipes.components.weights import MLPWeights
 from ignition.preparation.persistent import (
     allocated_tensor_bytes,
-    persistent_cat,
     persistent_copy,
     persistent_empty,
 )
@@ -39,6 +38,8 @@ VISION_WEIGHT_PREFIXES: tuple[str, ...] = (
     "patch_merger.",
     "pre_mm_projector_norm.",
     "vision_language_adapter.",
+    "model.vision_tower.",
+    "model.multi_modal_projector.",
 )
 
 VISION_HIDDEN_SIZE = 2048
@@ -153,7 +154,7 @@ class PixtralVisionSpec:
             return source
         if isinstance(source, (str, Path)):
             path = Path(source)
-            params_path = path / "params.json" if path.is_dir() else path
+            params_path = ((path / "params.json") if (path / "params.json").is_file() else (path / "config.json")) if path.is_dir() else path
             raw = json.loads(params_path.read_text(encoding="utf-8"))
             return cls.from_config(raw, text_hidden_size=text_hidden_size, norm_eps=norm_eps)
         if isinstance(source, Mapping):
@@ -760,6 +761,15 @@ class PixtralVisionWeights:
         cfg = PixtralVisionSpec.from_config(spec)
         active_shard = _resolve_vision_shard(cfg, shard)
         sources = getattr(loader, "_sources", None)
+        if isinstance(sources, Mapping) and "model.vision_tower.patch_conv.weight" in sources:
+            from .exl3 import load_hf_vision_weights
+
+            return load_hf_vision_weights(
+                loader,
+                cfg=cfg,
+                active_shard=active_shard,
+                host_allocator=host_allocator,
+            )
 
         def read_slice(
             name: str,

@@ -32,7 +32,6 @@ from ignition.preparation.persistent import (
     allocated_tensor_bytes,
     persistent_copy,
     persistent_empty,
-    persistent_zeros,
 )
 from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.tensor_metadata import record_numeric_tensor
@@ -54,6 +53,8 @@ _VISION_PREFIXES = (
     "pre_mm_projector_norm.",
     "vision_language_adapter.",
     "mm_embeddings.",
+    "model.vision_tower.",
+    "model.multi_modal_projector.",
 )
 
 
@@ -95,18 +96,24 @@ def inspect_mistral5_checkpoint(snapshot: str | Path) -> Mistral5Checkpoint:
             shards = []
             for shard in shard_names:
                 record, entries = _read_header(snapshot_path / shard, shard)
-                for name in entries:
+                if config.is_hf_layout and index_name == "model.safetensors.index.json":
+                    active_entries = {
+                        name: entry for name, entry in entries.items() if weight_map.get(name) == shard
+                    }
+                else:
+                    active_entries = entries
+                for name in active_entries:
                     if name in tensors:
                         raise CheckpointError(f"duplicate tensor across shards: {name}")
                     if weight_map.get(name) != shard:
                         raise CheckpointError(f"index/shard mismatch for {name}: found in {shard}")
-                tensors.update(entries)
+                tensors.update(active_entries)
                 shards.append(record)
             missing = weight_map.keys() - tensors.keys()
             if missing:
                 raise CheckpointError(f"indexed tensor missing from shards: {min(missing)}")
             total = sum(tensor.nbytes for tensor in tensors.values())
-            if declared is not None and declared < total:
+            if not (config.is_hf_layout or config.is_exl3) and declared is not None and declared < total:
                 raise CheckpointError(f"{index_name}: total_size {declared} is smaller than payload bytes {total}")
             return Mistral5Checkpoint(
                 snapshot=snapshot_path,
@@ -138,6 +145,17 @@ def validate_checkpoint_inventory(
     include_vision: bool = True,
 ) -> dict[str, int]:
     """Verify every checkpoint tensor matches the expected name, dtype, and shape schema."""
+    if manifest.config.is_hf_layout:
+        from .exl3 import validate_hf_checkpoint_inventory
+
+        return validate_hf_checkpoint_inventory(
+            manifest, include_mtp=include_mtp, include_vision=include_vision
+        )
+    if manifest.config.is_exl3:
+        backbone_n = sum(1 for k in manifest.tensors if not k.startswith(("mtp_", *_VISION_PREFIXES)))
+        mtp_n = sum(1 for k in manifest.tensors if k.startswith("mtp_")) if include_mtp else 0
+        vision_n = sum(1 for k in manifest.tensors if k.startswith(_VISION_PREFIXES)) if include_vision else 0
+        return {"backbone": backbone_n, "mtp": mtp_n, "vision": vision_n, "total": backbone_n + mtp_n + vision_n}
     expected = manifest.config.expected_checkpoint_tensors(
         include_mtp=include_mtp, include_vision=include_vision
     )
@@ -314,6 +332,7 @@ class RoutedMXFP4Weights:
     "routed_expert_norm",
     "routed_expert_up_proj",
     "experts",
+    "expert_trellis",
     "shared_experts",
 ))
 @dataclass(frozen=True)
@@ -329,6 +348,7 @@ class LatentMoEWeights:
     routed_expert_up_proj: torch.Tensor
     experts: PreparedExperts | RoutedMXFP4Weights | OffloadedLayerScales
     shared_experts: UngatedMLPWeights
+    expert_trellis: object | None = None
 
 
 @weight_container(("attention_norm", "attention_connection", "mixer", "ffn_norm", "ffn_connection", "ffn"))
@@ -432,6 +452,7 @@ class Mistral5Weights:
         include_mtp: bool = True,
         prepare_b12x_moe: bool = True,
         draft_head_quantization: str | None = None,
+        target_head_quantization: str | None = None,
         gdp_quantization: str | None = None,
         steering_sidecar: str | Path | None = None,
         tiered_packer: TieredExpertExtentPacker | None = None,
@@ -442,11 +463,32 @@ class Mistral5Weights:
             raise ValueError(
                 f"draft_head_quantization must be None, 'nvfp4', or 'mxfp8', got {draft_head_quantization!r}"
             )
+        if target_head_quantization not in (None, "nvfp4", "mxfp8"):
+            raise ValueError(
+                f"target_head_quantization must be None, 'nvfp4', or 'mxfp8', got {target_head_quantization!r}"
+            )
         if gdp_quantization not in (None, "mxfp8"):
             raise ValueError(f"gdp_quantization must be None or 'mxfp8', got {gdp_quantization!r}")
         load_mtp = bool(include_mtp and manifest.config.mtp is not None)
         if draft_head_quantization is not None and not load_mtp:
             raise ValueError("draft_head_quantization requires include_mtp=True and an MTP-enabled config")
+        if manifest.config.is_hf_layout:
+            from .exl3 import load_hf_mistral5_weights
+
+            return load_hf_mistral5_weights(
+                manifest,
+                device,
+                shard=shard,
+                include_mtp=include_mtp,
+                prepare_b12x_moe=prepare_b12x_moe,
+                draft_head_quantization=draft_head_quantization,
+                target_head_quantization=target_head_quantization,
+                gdp_quantization=gdp_quantization,
+                steering_sidecar=steering_sidecar,
+                tiered_packer=tiered_packer,
+                host_allocator=host_allocator,
+                progress=progress,
+            )
         before = allocated_tensor_bytes(device)
         with Mistral5WeightLoader(
             manifest,
@@ -607,6 +649,32 @@ class Mistral5WeightLoader(DirectWeightLoader):
         self.validate_scales = bool(validate_scales)
         self.host_allocator: HostWeightAllocator | None = host_allocator
         self.mapped_host_bytes: int = 0
+        from .exl3 import Exl3DequantCache
+
+        self._exl3_cache = Exl3DequantCache()
+
+    def __exit__(self, exc_type, exc, tb):
+        self._exl3_cache.clear()
+        return super().__exit__(exc_type, exc, tb)
+
+    def _has_exl3(self, prefix: str) -> bool:
+        return f"{prefix}.trellis" in self._sources
+
+    def load_tensor(self, name: str, *, extent=None, temporary: bool = False) -> torch.Tensor:
+        if self.config.is_exl3:
+            src = self._sources[name]
+            if src.dtype == torch.float16:
+                from .exl3 import record_numeric_tensor
+
+                tmp = super().load_tensor(name, extent=extent, temporary=True)
+                alloc = torch.empty if temporary else persistent_empty
+                out = alloc(tmp.shape, dtype=torch.bfloat16, device=self.device)
+                out.copy_(tmp)
+                del tmp
+                if not temporary:
+                    record_numeric_tensor(out)
+                return out
+        return super().load_tensor(name, extent=extent, temporary=temporary)
 
     @property
     def quantization(self) -> Mapping[str, Any]:
@@ -650,6 +718,28 @@ class Mistral5WeightLoader(DirectWeightLoader):
         ranges = (None,) * len(prefixes) if row_ranges is None else tuple(row_ranges)
         if not prefixes or len(prefixes) != len(ranges):
             raise ValueError("BF16 linear group requires matching prefixes and row_ranges")
+        if self.config.is_exl3 or any(self._has_exl3(p) for p in prefixes):
+            from .exl3 import _load_float_or_exl3_slice_bf16, record_numeric_tensor
+
+            parts = [
+                _load_float_or_exl3_slice_bf16(
+                    self, p, rows=rr, columns=column_range, temporary=True
+                )
+                for p, rr in zip(prefixes, ranges, strict=True)
+            ]
+            cols = parts[0].shape[1]
+            total_rows = sum(part.shape[0] for part in parts)
+            alloc = torch.empty if temporary else persistent_empty
+            out = alloc((total_rows, cols), dtype=torch.bfloat16, device=self.device)
+            cursor = 0
+            for part in parts:
+                stop = cursor + part.shape[0]
+                out[cursor:stop].copy_(part)
+                cursor = stop
+            del parts
+            if not temporary:
+                record_numeric_tensor(out)
+            return out
         slices = []
         for prefix, row_range in zip(prefixes, ranges, strict=True):
             source = self._sources[f"{prefix}.weight"]
@@ -696,6 +786,23 @@ class Mistral5WeightLoader(DirectWeightLoader):
         ranges = (None,) * len(prefixes) if row_ranges is None else tuple(row_ranges)
         if not prefixes or len(prefixes) != len(ranges):
             raise ValueError("MXFP8 linear group requires matching prefixes and row_ranges")
+        if self.config.is_exl3 or any(self._has_exl3(p) for p in prefixes):
+            from .exl3 import _load_float_or_exl3_mxfp8_blocks, _pack_mxfp8_blocks
+
+            v_parts: list[torch.Tensor] = []
+            s_parts: list[torch.Tensor] = []
+            for p, rr in zip(prefixes, ranges, strict=True):
+                v, s = _load_float_or_exl3_mxfp8_blocks(
+                    self, p, rows=rr, columns=column_range
+                )
+                v_parts.append(v)
+                s_parts.append(s)
+            vals = torch.cat(v_parts, dim=0)
+            scales = torch.cat(s_parts, dim=0)
+            del v_parts, s_parts
+            packed = _pack_mxfp8_blocks(vals, scales, temporary=temporary)
+            del vals, scales
+            return packed
         has_scales = [self._has_qscale(p) for p in prefixes]
         if not any(has_scales):
             return self.load_bf16_linear_group(prefixes, row_ranges=ranges, column_range=column_range, temporary=temporary)
@@ -1121,12 +1228,20 @@ class Mistral5WeightLoader(DirectWeightLoader):
                 device=self.device,
             )
         else:
-            experts = self.load_routed_experts(
-                prefix,
-                expert_ids=expert_ids,
-                prepare_b12x=prepare_b12x,
-                temporary=temporary,
-            )
+            if f"{prefix}.experts.0.w1.trellis" in self._sources:
+                from .exl3 import load_hf_routed_exl3_experts
+
+                experts, expert_trellis = load_hf_routed_exl3_experts(
+                    self, prefix, expert_ids=expert_ids, temporary=temporary
+                )
+            else:
+                experts = self.load_routed_experts(
+                    prefix,
+                    expert_ids=expert_ids,
+                    prepare_b12x=prepare_b12x,
+                    temporary=temporary,
+                )
+                expert_trellis = None
         return LatentMoEWeights(
             shortcut_read_logit=shortcut_read_logit,
             shortcut_norm=shortcut_norm,
@@ -1137,6 +1252,7 @@ class Mistral5WeightLoader(DirectWeightLoader):
             routed_expert_up_proj=up_proj,
             experts=experts,
             shared_experts=shared,
+            expert_trellis=expert_trellis if tiered_packer is None else None,
         )
 
     def load_block(

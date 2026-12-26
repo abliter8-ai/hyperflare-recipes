@@ -390,6 +390,14 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.gdp_quantization.gdp_quantization
 
     @property
+    def dual_nvfp4_decode(self) -> bool:
+        return bool(self.parameters.dual_nvfp4_decode)
+
+    @property
+    def target_head_quantization(self) -> str | None:
+        return self.parameters.target_head_quantization
+
+    @property
     def steering_sidecar(self) -> str | None:
         return self.parameters.steering_sidecar
 
@@ -404,7 +412,6 @@ class PreparationConfig(BasePreparationConfig):
             self.parameters.speculation is not None
             and self.parameters.speculation.adaptive
             and self.parameters.speculation.draft_tokens == 3
-            and self.tiered_moe_offload.enabled
             and 3 not in base
         ):
             return tuple(sorted((*base, 3)))
@@ -2119,8 +2126,17 @@ def _preparation_identities(
     if config.gdp_quantization is not None:
         tuning_payload["gdp_quantization"] = config.gdp_quantization
         forward_namespace["gdp_quantization"] = config.gdp_quantization
+    if config.dual_nvfp4_decode:
+        tuning_payload["dual_nvfp4_decode"] = True
+        forward_namespace["dual_nvfp4_decode"] = True
+    if config.target_head_quantization is not None:
+        tuning_payload["target_head_quantization"] = config.target_head_quantization
+        forward_namespace["target_head_quantization"] = config.target_head_quantization
     if steering_sidecar_sha256 is not None:
         forward_namespace["steering_sidecar_sha256"] = steering_sidecar_sha256
+    host_mapped_mode = getattr(config.parameters, "host_mapped_weights", "auto")
+    if host_mapped_mode != "auto":
+        forward_namespace["host_mapped_weights"] = host_mapped_mode
     if tiered_identity:
         forward_namespace.update(tiered_identity)
     tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
@@ -2212,13 +2228,23 @@ def prepare_rank(
         )
         cleanup.tiered = tiered
 
+        host_mapped_mode = getattr(config.parameters, "host_mapped_weights", "auto")
+        use_host_mapped_weights = (
+            host_mapped_mode == "on"
+            or (
+                host_mapped_mode == "auto"
+                and (tiered.enabled or model_cfg.is_exl3)
+                and is_low_vram_discrete
+            )
+        )
         host_weight_allocator = (
             core_storage.host_allocate
-            if (tiered.enabled and core_storage is not None and is_low_vram_discrete)
+            if (core_storage is not None and use_host_mapped_weights)
             else None
         )
 
-        with phase(progress, "Load model weights"), transient_storage_context(core_storage):
+        outer_transient = None if model_cfg.is_exl3 else core_storage
+        with phase(progress, "Load model weights"), transient_storage_context(outer_transient):
             weights = Mistral5Weights.load(
                 manifest,
                 device,
@@ -2226,17 +2252,23 @@ def prepare_rank(
                 include_mtp=config.mtp,
                 prepare_b12x_moe=True,
                 draft_head_quantization=config.draft_head_quantization,
+                target_head_quantization=config.target_head_quantization,
                 gdp_quantization=config.gdp_quantization,
                 steering_sidecar=config.steering_sidecar,
                 tiered_packer=tiered.packer,
                 host_allocator=host_weight_allocator,
                 progress=progress,
             )
-            if config.language_model_only:
+            decode_weights = (
+                _nvfp4_decode_weights(weights)
+                if config.dual_nvfp4_decode
+                else weights
+            )
+            if config.language_model_only or not any(name.startswith(VISION_WEIGHT_PREFIXES) for name in manifest.tensors):
                 vision_weights = None
             else:
                 vision_spec = PixtralVisionSpec.from_config(model_cfg)
-                with DirectWeightLoader(
+                with transient_storage_context(core_storage), DirectWeightLoader(
                     manifest,
                     device,
                     prefixes=VISION_WEIGHT_PREFIXES,
@@ -2268,6 +2300,7 @@ def prepare_rank(
             vision_weights=vision_weights,
             tiered=tiered,
             cleanup=cleanup,
+            decode_weights=decode_weights,
         )
     except BaseException:
         cleanup.close()
@@ -2307,6 +2340,53 @@ class _RankCleanup:
             self.tiered.close()
 
 
+def _nvfp4_decode_weights(weights: Mistral5Weights) -> Mistral5Weights:
+    """Copy block-level MXFP8 projections to NVFP4 for decode/verify only.
+
+    Prefill decoders keep the original MXFP8 weights and scratch sizing.
+    """
+    import dataclasses
+    from b12x.gemm.blockscaled import MXFP8LinearWeight
+    from hyperflare_recipes.components.vocabulary import nvfp4_draft_projection
+    from .mlp import UngatedMLPWeights
+    from .weights import GDPWeights, LatentMoEWeights, SparseMQAWeights
+
+    converted = {}
+
+    def conv(weight):
+        if not isinstance(weight, MXFP8LinearWeight):
+            return weight
+        key = id(weight)
+        if key not in converted:
+            converted[key] = nvfp4_draft_projection(weight, rows_per_chunk=1024)
+        return converted[key]
+
+    def conv_mlp(mlp):
+        if not isinstance(mlp, UngatedMLPWeights):
+            return mlp
+        return dataclasses.replace(mlp, w1=conv(mlp.w1), w2=conv(mlp.w2))
+
+    blocks = []
+    for block in weights.blocks:
+        mixer = block.mixer
+        if isinstance(mixer, GDPWeights):
+            mixer = dataclasses.replace(mixer, wqkv_gate=conv(mixer.wqkv_gate), wo=conv(mixer.wo))
+        elif isinstance(mixer, SparseMQAWeights):
+            indexer = mixer.indexer
+            if indexer is not None:
+                indexer = dataclasses.replace(indexer, wq_b=conv(indexer.wq_b))
+            mixer = dataclasses.replace(
+                mixer, qkv_proj=conv(mixer.qkv_proj), wo=conv(mixer.wo), indexer=indexer
+            )
+        ffn = block.ffn
+        if isinstance(ffn, UngatedMLPWeights):
+            ffn = conv_mlp(ffn)
+        elif isinstance(ffn, LatentMoEWeights):
+            ffn = dataclasses.replace(ffn, shared_experts=conv_mlp(ffn.shared_experts))
+        blocks.append(dataclasses.replace(block, mixer=mixer, ffn=ffn))
+    return dataclasses.replace(weights, blocks=tuple(blocks))
+
+
 def _prepare_rank_body(
     snapshot: Path,
     config: PreparationConfig,
@@ -2324,7 +2404,10 @@ def _prepare_rank_body(
     vision_weights,
     tiered: TieredMoeAttachment,
     cleanup: _RankCleanup,
+    decode_weights: Mistral5Weights | None = None,
 ) -> PreparedModel:
+    if decode_weights is None:
+        decode_weights = weights
     with phase(progress, "Allocate model state and collectives"):
         layout = continuation_layout(
             model_cfg,
@@ -2441,7 +2524,7 @@ def _prepare_rank_body(
 
         dcp_shards = None if context is None else context.shards
         tuning_identity, forward_namespace, identity = _preparation_identities(
-            json.loads((snapshot / "params.json").read_text(encoding="utf-8")),
+            json.loads(((snapshot / "params.json") if (snapshot / "params.json").is_file() else (snapshot / "config.json")).read_text(encoding="utf-8")),
             [s.header_sha256 for s in manifest.shards],
             config,
             shard.world_size,
@@ -2521,7 +2604,7 @@ def _prepare_rank_body(
         spec_ctx: _SpeculativeContext | None = None
         if config.mtp:
             spec_ctx = _SpeculativeContext(
-                weights,
+                decode_weights,
                 pool,
                 requests,
                 inputs,
@@ -2758,7 +2841,7 @@ def _prepare_rank_body(
                         steering=has_steering,
                     )
                     decoder = PreparedMistral5Decoder(
-                        weights,
+                        decode_weights,
                         pool,
                         meta,
                         mode="decode",
@@ -2948,7 +3031,7 @@ def _prepare_rank_body(
     converted = convert_with_config(snapshot)
     frontend_settings = prepare_frontend_settings(
         snapshot,
-        language_model_only=config.language_model_only,
+        language_model_only=(config.language_model_only or vision_weights is None),
         converted=converted,
     )
     assets = runtime_assets(snapshot, tokenizer=converted[0])
@@ -2956,10 +3039,10 @@ def _prepare_rank_body(
         signatures,
         buffers,
         pool,
-        image_slots=config.image_concurrency,
+        image_slots=0 if (config.language_model_only or vision_weights is None) else config.image_concurrency,
         vocabulary=VOCABULARY,
         draft_lag=1 if config.mtp else None,
-        include_vision=not config.language_model_only,
+        include_vision=(not config.language_model_only and vision_weights is not None),
         page_tokens=config.page_tokens,
         replicated=context is None,
         steering=has_steering,

@@ -149,6 +149,16 @@ def convert_with_config(
     ``decode(..., skip_special_tokens=True)`` strips control tokens while
     preserving reasoning delimiters.
     """
+    snap_path = Path(snapshot)
+    if snap_path.is_dir() and not (snap_path / "tekken.json").is_file() and (snap_path / "tokenizer.json").is_file():
+        tokenizer = Tokenizer.from_file(str(snap_path / "tokenizer.json"))
+        tok_cfg_path = snap_path / "tokenizer_config.json"
+        tok_cfg = (
+            json.loads(tok_cfg_path.read_text(encoding="utf-8"))
+            if tok_cfg_path.is_file()
+            else {"tokenizer_class": "PreTrainedTokenizerFast", "model_max_length": int(model_max_length)}
+        )
+        return tokenizer, tok_cfg
     data = _load_tekken_payload(snapshot)
     pattern, vocab_size, num_special, special_tokens, bpe_ranks = _parse_tekken_tables(data)
 
