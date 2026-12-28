@@ -3734,14 +3734,18 @@ def test_dsa_indexer_scratch_mxfp8_elision_and_decoder_aliasing(monkeypatch: pyt
     assert decoder_indexer_q_scratch_flags(
         all_mx_weights, 64, 4096, activation_mode="auto", session=None, device="cuda"
     ) == (True, False)
-    # 2. shared_verify_scratch (min=4, max=64) -> spans A16 (< 29) and fused MXFP8 (>= 29).
+    # The 4..64 range spans the A16 and MXFP8 paths on both SM120 and SM121.
     assert decoder_indexer_q_scratch_flags(
         all_mx_weights, 4, 64, activation_mode="auto", session=None, device="cuda"
     ) == (True, True)
-    # 3. small-batch decode (min=1, max=16) -> A16 only, BF16 q_normed retained.
-    assert decoder_indexer_q_scratch_flags(
-        all_mx_weights, 1, 16, activation_mode="auto", session=None, device="cuda"
-    ) == (False, True)
+    # The 1..16 range crosses the 10-row SM121 threshold but stays below 29 on SM120.
+    from hyperflare_recipes.recipes.mistral5 import wide_residual
+
+    for sm121 in (False, True):
+        monkeypatch.setattr(wide_residual, "is_sm121_device", lambda _device: sm121)
+        assert decoder_indexer_q_scratch_flags(
+            all_mx_weights, 1, 16, activation_mode="auto", session=None, device="cuda"
+        ) == (sm121, True)
     # 4. native_dense_activations=True -> quantized at all batch sizes, elide BF16 q_normed.
     native_session = SimpleNamespace(native_dense_activations=True)
     assert decoder_indexer_q_scratch_flags(

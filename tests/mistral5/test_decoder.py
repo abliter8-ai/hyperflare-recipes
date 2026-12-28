@@ -1467,7 +1467,7 @@ def test_prepared_dsa_indexer_fused_mxfp8_replay_and_a16_cuda() -> None:
 
 
 def test_prepared_mistral5_decoder_dsa_ln_mxfp8_aliasing_overlap_cuda() -> None:
-    """Verify PreparedMistral5Decoder with stream_overlap=True, shared .rows(16/64), and ffn_mx aliasing."""
+    """Verify PreparedMistral5Decoder with stream_overlap=True, shared .rows(8/64), and ffn_mx aliasing."""
     from b12x.moe import fused_moe as b12x_moe
     from hyperflare_recipes.components.weights import prepare_experts_weights, quantize_bf16_linear_as_mxfp8
     from hyperflare_recipes.recipes.mistral5.decoder import (
@@ -1722,7 +1722,7 @@ def test_prepared_mistral5_decoder_dsa_ln_mxfp8_aliasing_overlap_cuda() -> None:
     w_bf = _make_weights(mqa0_bf, mqa1_bf)
     w_mx = _make_weights(mqa0_mx, mqa1_mx)
 
-    caps = (16, 64)
+    caps = (8, 64)
     pages = 2
     pool_bf = Mistral5StatePool.for_model(cfg, slots=2, pages=pages, device=device)
     pool_mx = Mistral5StatePool.for_model(cfg, slots=2, pages=pages, device=device)
@@ -1798,8 +1798,8 @@ def test_prepared_mistral5_decoder_dsa_ln_mxfp8_aliasing_overlap_cuda() -> None:
                     activation_mode="auto",
                 )
 
-            # Verify cap=16 (< 29) uses A16 BF16 q_normed while cap=64 (>= 29) fuses MXFP8 aliased to ffn_mx.
-            for block in decoders_mx[16].blocks:
+            # Eight rows use A16 on both SM120 and SM121. At 64 rows both reuse ffn_mx.
+            for block in decoders_mx[8].blocks:
                 assert block.mixer.indexer is not None
                 assert not block.mixer.indexer._fuse_q_mxfp8
                 assert block.routed_task is not None or not block.spec.is_moe
