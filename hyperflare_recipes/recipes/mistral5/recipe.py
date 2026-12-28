@@ -768,7 +768,11 @@ class Mistral5Parameters(RecipeParameters):
         self, world_sizes: tuple[int, ...], context: ParameterContext
     ) -> tuple[int, ...]:
         sizes = super().filter_world_sizes(world_sizes, context)
-        if _is_flash_checkpoint(context.checkpoint) and not self.tiered_moe_offload.enabled:
+        if (
+            _is_flash_checkpoint(context.checkpoint)
+            and not _is_exl3_checkpoint(context.checkpoint)
+            and not self.tiered_moe_offload.enabled
+        ):
             is_sm103 = bool(context.gpus and all(gpu.capability == (10, 3) for gpu in context.gpus))
             if not is_sm103:
                 sizes = tuple(size for size in sizes if size not in (1, 2))
@@ -800,6 +804,10 @@ class Mistral5Parameters(RecipeParameters):
         )
 
     def validate(self, context: ParameterContext) -> None:
+        if _is_exl3_checkpoint(context.checkpoint) and self.expert_scale_compression.encoding is not None:
+            raise UsageError(
+                "--expert-scale-compression is not supported for Mistral 5 EXL3 checkpoints"
+            )
         super().validate(context)
         if _is_exl3_checkpoint(context.checkpoint):
             if (
@@ -823,6 +831,10 @@ class Mistral5Parameters(RecipeParameters):
             if self.lm_head_quantization.lm_head_quantization is not None:
                 raise UsageError(
                     "--lm-head-quantization is not supported for Mistral 5 EXL3 checkpoints"
+                )
+            if self.expert_scale_compression.encoding is not None:
+                raise UsageError(
+                    "--expert-scale-compression is not supported for Mistral 5 EXL3 checkpoints"
                 )
         if self.draft_vocab_size is not None and context.world_size is not None and context.world_size != 1:
             raise UsageError("--draft-vocab-size is supported only for single-GPU (TP1) preparation")
@@ -1061,6 +1073,8 @@ def prepare(
         raise UsageError("--enable-offload is not supported for Mistral 5 EXL3 checkpoints")
     if is_exl3 and plan.parameters.lm_head_quantization.lm_head_quantization is not None:
         raise UsageError("--lm-head-quantization is not supported for Mistral 5 EXL3 checkpoints")
+    if is_exl3 and plan.parameters.expert_scale_compression.encoding is not None:
+        raise UsageError("--expert-scale-compression is not supported for Mistral 5 EXL3 checkpoints")
     if plan.world_size == 1 and ranks is not None:
         raise ValueError("single-rank Mistral 5 preparation does not use a multi-host rendezvous")
     prep_kwargs = common_preparation_kwargs(
@@ -1132,13 +1146,21 @@ def _inspect_exl3_replacement(metadata: Path, replacement: Checkpoint) -> Checkp
     src_plain = _FLASH_PLAIN_RANKS if is_flash else RECIPE.plain_ranks
     exl3_ranks = MappingProxyType(
         {
-            w: (replace(c, graph_bytes=min(c.graph_bytes, 2 << 30)) if w in (1, 2) else c)
+            w: (
+                replace(c, graph_bytes=min(c.graph_bytes, 2 << 30))
+                if not is_flash and w in (1, 2)
+                else c
+            )
             for w, c in src_ranks.items()
         }
     )
     exl3_plain = MappingProxyType(
         {
-            w: (replace(c, graph_bytes=min(c.graph_bytes, 2 << 30)) if w in (1, 2) else c)
+            w: (
+                replace(c, graph_bytes=min(c.graph_bytes, 2 << 30))
+                if not is_flash and w in (1, 2)
+                else c
+            )
             for w, c in src_plain.items()
         }
     )
@@ -1147,6 +1169,7 @@ def _inspect_exl3_replacement(metadata: Path, replacement: Checkpoint) -> Checkp
         served_model_name=_FLASH_SERVED_NAME if is_flash else _NANO_SERVED_NAME,
         device_bytes=estimate.device_bytes,
         draft_bytes=estimate.draft_bytes,
+        scale_compressed_device_bytes=MappingProxyType({}),
         ranks=exl3_ranks,
         plain_ranks=exl3_plain,
     )

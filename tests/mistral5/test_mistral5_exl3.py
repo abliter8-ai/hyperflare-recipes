@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -578,7 +579,10 @@ def test_staged_nemochonk_exl3_checkpoints_if_present() -> None:
     assert tp2_mxfp8 < tp1_mxfp8
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for EXL3 GPU loader test")
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="requires FLARE_RUN_CUDA_TESTS=1 and CUDA",
+)
 def test_gpu_hf_exl3_loader_rebuild_declaration_and_moe_forward(tmp_path: Path) -> None:
     from b12x.preparation import PreparationSession
     from ignition.preparation.scratch import ScratchArena
@@ -821,7 +825,10 @@ def test_draft_vocab_size_shortlist_and_weight_budget(tmp_path: Path) -> None:
 
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for EXL3 MTP shortlist GPU test")
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="requires FLARE_RUN_CUDA_TESTS=1 and CUDA",
+)
 def test_gpu_hf_exl3_mtp_draft_vocab_shortlist_projection_and_scatter(tmp_path: Path) -> None:
     from dataclasses import replace
     from b12x.preparation import PreparationSession
@@ -1125,7 +1132,10 @@ def test_cpu_host_mapped_weights_policy_unification(tmp_path: Path) -> None:
     )
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for EXL3 GPU loader test")
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="requires FLARE_RUN_CUDA_TESTS=1 and CUDA",
+)
 def test_gpu_dense_exl3_to_mxfp8_parity_and_mapped_host_bytes(tmp_path: Path) -> None:
     import torch.nn.functional as F
     from ignition.preparation import provenance

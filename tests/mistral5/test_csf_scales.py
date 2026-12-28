@@ -20,6 +20,7 @@ from hyperflare_recipes.parameters import (
 from hyperflare_recipes.recipes.mistral5 import bootstrap as m5_bootstrap
 from hyperflare_recipes.recipes.mistral5 import weights as m5_weights
 from hyperflare_recipes.recipes.mistral5.recipe import (
+    Mistral5Exl3Checkpoint,
     Mistral5Parameters,
     RECIPE,
 )
@@ -61,6 +62,34 @@ def test_expert_scale_compression_cli_and_offload_rejection() -> None:
     assert tuning_id != m5_bootstrap._preparation_identities(
         {}, ["h0"], m5_bootstrap.PreparationConfig(parameters=RECIPE.parameters, devices=(0, 1)), 2
     )[0]
+
+
+def test_expert_scale_compression_rejected_for_exl3_at_parameter_and_preparation_boundaries() -> None:
+    base = RECIPE.checkpoints[0]
+    exl3_ckpt = Mistral5Exl3Checkpoint(
+        alias=base.alias,
+        repository=base.repository,
+        revision=base.revision,
+        architecture=base.architecture,
+        stored_bytes=base.stored_bytes,
+        device_bytes=base.device_bytes,
+        draft_bytes=base.draft_bytes,
+        ranks=base.ranks,
+        plain_ranks=base.plain_ranks,
+        served_model_name=base.served_model_name,
+        scale_compressed_device_bytes={},
+        exl3_codebook="mul1",
+    )
+    gpu = SimpleNamespace(name="NVIDIA GB10", total_bytes=123 << 30, capability=(12, 1), integrated=True)
+    ctx = ParameterContext(recipe=RECIPE, checkpoint=exl3_ckpt, world_size=1, gpus=(gpu,))
+    params = replace(
+        RECIPE.parameters,
+        expert_scale_compression=ExpertScaleCompressionParameters(encoding="csf"),
+    )
+    with pytest.raises(UsageError, match="EXL3"):
+        params.validate(ctx)
+    with pytest.raises(ValueError, match="EXL3"):
+        m5_bootstrap.PreparationConfig(parameters=params, devices=(0,), is_exl3=True)
 
 
 def test_csf_scale_scratch_shared_slicing_and_transient_raw_scales(monkeypatch: pytest.MonkeyPatch) -> None:

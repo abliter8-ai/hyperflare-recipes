@@ -555,6 +555,10 @@ class Mistral5Weights:
             raise ValueError(
                 f"lm_head_quantization must be None or 'bf12', got {lm_head_quantization!r}"
             )
+        if getattr(getattr(manifest, "config", None), "is_exl3", False) and expert_scale_compression is not None:
+            raise ValueError(
+                "--expert-scale-compression is not supported for Mistral 5 EXL3 checkpoints"
+            )
         if expert_scale_compression not in (None, "csf"):
             raise ValueError(
                 f"expert_scale_compression must be None or 'csf', got {expert_scale_compression!r}"
@@ -865,6 +869,10 @@ class Mistral5WeightLoader(DirectWeightLoader):
             raise ValueError("mtp_overlay requires include_mtp=True")
         self.mtp_overlay = None if mtp_overlay is None else Path(mtp_overlay).expanduser().resolve()
         self.load_mtp_indexer = bool(load_mtp_indexer)
+        if getattr(self.config, "is_exl3", False) and expert_scale_compression is not None:
+            raise ValueError(
+                "--expert-scale-compression is not supported for Mistral 5 EXL3 checkpoints"
+            )
         if expert_scale_compression not in (None, "csf"):
             raise ValueError(
                 f"expert_scale_compression must be None or 'csf', got {expert_scale_compression!r}"
