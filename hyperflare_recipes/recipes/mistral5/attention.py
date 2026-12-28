@@ -25,7 +25,6 @@ from b12x.preparation import (
 
 from hyperflare_recipes.components import side_streams
 from hyperflare_recipes.components.collectives import PreparedAllGather, PreparedAllReduce
-from hyperflare_recipes.components.dense_epilogues import uses_quantized_dense_activation
 from hyperflare_recipes.components.head_exchange import PreparedLseReduceScatter, pack_width
 from hyperflare_recipes.components.indexer import PreparedSparseIndexer
 from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
@@ -57,6 +56,7 @@ from .wide_residual import (
     _quantize_store_mxfp8_row,
     _store_padded_mxfp8_row,
     allocate_mxfp8_activation,
+    should_emit_fused_mxfp8,
     weight_supports_fused_mxfp8,
 )
 
@@ -673,7 +673,7 @@ class PreparedDSAIndexer:
             workspace is not None
             and self.tokens > 0
             and weight_supports_fused_mxfp8(weights.wq_b, self.device, self.hidden)
-            and uses_quantized_dense_activation(
+            and should_emit_fused_mxfp8(
                 self.tokens,
                 activation_mode=activation_mode,
                 session=session,

@@ -1341,27 +1341,30 @@ def test_prepared_dsa_indexer_fused_mxfp8_replay_and_a16_cuda() -> None:
         head_dim=dsa.head_dim, n_heads=dsa.n_heads,
     )
 
-    # 1. M=16 in auto mode keeps A16 BF16 path (fused MXFP8 inactive).
-    pages_16 = 2
-    idx_cache_16 = torch.zeros((pages_16, PAGE_TOKENS * (dsa.head_dim + 4)), dtype=torch.uint8, device=device)
-    meta_16 = SparseMQAMetadata.allocate(16, 1, pages_16, device, shared_page_table=True)
-    scratch_16 = DSAIndexerScratch.allocate(16, hidden, dsa, device)
-    src_16 = torch.randn((16, hidden), dtype=torch.bfloat16, device=device) * 0.5
-    ws_16 = ScratchArena(device)
-    ws_16.reserve(16 << 20)
+    # Auto mode keeps A16 below the device-specific crossover.
+    sm121 = torch.cuda.get_device_capability(device) == (12, 1)
+    rows = 9 if sm121 else 16
+    pages_small = 2
+    idx_cache_small = torch.zeros((pages_small, PAGE_TOKENS * (dsa.head_dim + 4)), dtype=torch.uint8, device=device)
+    meta_small = SparseMQAMetadata.allocate(rows, 1, pages_small, device, shared_page_table=True)
+    scratch_small = DSAIndexerScratch.allocate(rows, hidden, dsa, device)
+    src_small = torch.randn((rows, hidden), dtype=torch.bfloat16, device=device) * 0.5
+    ws_small = ScratchArena(device)
+    ws_small.reserve(16 << 20)
     with PreparationSession(device=device, autotune=False, compile_workers=0) as session:
         idx_a16 = PreparedDSAIndexer(
-            w_mx, dsa, src_16, scratch_16, idx_cache_16, meta_16,
-            mode="prefill", session=session, name="t.idx16", workspace=ws_16, activation_mode="auto",
+            w_mx, dsa, src_small, scratch_small, idx_cache_small, meta_small,
+            mode="prefill", session=session, name=f"t.idx{rows}", workspace=ws_small, activation_mode="auto",
         )
         assert not idx_a16._fuse_q_mxfp8
         assert idx_a16.proj_q.activation_mode == "auto"
         session.freeze()
-        ws_16.finalize()
-        ws_16.freeze()
+        ws_small.finalize()
+        ws_small.freeze()
 
     # 2. Fused MXFP8 path across non-128-multiple and 4096 rows with CUDA graph replay + poisoning.
-    for tokens in (29, 32, 96, 128, 4096):
+    sm121_rows = (10, 28) if sm121 else ()
+    for tokens in (*sm121_rows, 29, 32, 96, 128, 4096):
         pages = (tokens + PAGE_TOKENS - 1) // PAGE_TOKENS
         cache_ref = torch.zeros((pages, PAGE_TOKENS * (dsa.head_dim + 4)), dtype=torch.uint8, device=device)
         cache_mx = torch.zeros_like(cache_ref)
@@ -1467,7 +1470,7 @@ def test_prepared_dsa_indexer_fused_mxfp8_replay_and_a16_cuda() -> None:
 
 
 def test_prepared_mistral5_decoder_dsa_ln_mxfp8_aliasing_overlap_cuda() -> None:
-    """Verify PreparedMistral5Decoder with stream_overlap=True, shared .rows(8/64), and ffn_mx aliasing."""
+    """Verify PreparedMistral5Decoder with stream_overlap=True, shared .rows(8/16/64), and ffn_mx aliasing."""
     from b12x.moe import fused_moe as b12x_moe
     from hyperflare_recipes.components.weights import prepare_experts_weights, quantize_bf16_linear_as_mxfp8
     from hyperflare_recipes.recipes.mistral5.decoder import (
@@ -1722,7 +1725,8 @@ def test_prepared_mistral5_decoder_dsa_ln_mxfp8_aliasing_overlap_cuda() -> None:
     w_bf = _make_weights(mqa0_bf, mqa1_bf)
     w_mx = _make_weights(mqa0_mx, mqa1_mx)
 
-    caps = (8, 64)
+    caps = (8, 16, 64)
+    crossover = 10 if torch.cuda.get_device_capability(device) == (12, 1) else 29
     pages = 2
     pool_bf = Mistral5StatePool.for_model(cfg, slots=2, pages=pages, device=device)
     pool_mx = Mistral5StatePool.for_model(cfg, slots=2, pages=pages, device=device)
@@ -1798,18 +1802,16 @@ def test_prepared_mistral5_decoder_dsa_ln_mxfp8_aliasing_overlap_cuda() -> None:
                     activation_mode="auto",
                 )
 
-            # Eight rows use A16 on both SM120 and SM121. At 64 rows both reuse ffn_mx.
-            for block in decoders_mx[8].blocks:
-                assert block.mixer.indexer is not None
-                assert not block.mixer.indexer._fuse_q_mxfp8
-                assert block.routed_task is not None or not block.spec.is_moe
-            for block in decoders_mx[64].blocks:
-                assert block.mixer.indexer is not None
-                assert block.mixer.indexer._fuse_q_mxfp8
-                assert block.mixer.indexer._q_mx is not None
-                assert block.mixer.indexer._q_mx.values.data_ptr() == decoders_mx[64].scratch.ffn_mx.values.data_ptr()
-                assert block.mixer.indexer._q_mx.scale_mma.data_ptr() == decoders_mx[64].scratch.ffn_mx.scale_mma.data_ptr()
-                assert block.routed_task is not None or not block.spec.is_moe
+            for cap, decoder in decoders_mx.items():
+                for block in decoder.blocks:
+                    indexer = block.mixer.indexer
+                    assert indexer is not None
+                    assert indexer._fuse_q_mxfp8 == (cap >= crossover)
+                    if cap >= crossover:
+                        assert indexer._q_mx is not None
+                        assert indexer._q_mx.values.data_ptr() == decoder.scratch.ffn_mx.values.data_ptr()
+                        assert indexer._q_mx.scale_mma.data_ptr() == decoder.scratch.ffn_mx.scale_mma.data_ptr()
+                    assert block.routed_task is not None or not block.spec.is_moe
 
             session.freeze()
             ws_bf.finalize()
@@ -1817,7 +1819,7 @@ def test_prepared_mistral5_decoder_dsa_ln_mxfp8_aliasing_overlap_cuda() -> None:
             ws_mx.finalize()
             ws_mx.freeze()
 
-            # Capture CUDA graphs for both capacities sharing one DecoderScratch, then poison ffn_mx and replay.
+            # Capture CUDA graphs for all capacities sharing one DecoderScratch, then poison ffn_mx and replay.
             for cap in caps:
                 dec_bf = decoders_bf[cap]
                 dec_mx = decoders_mx[cap]
@@ -1850,7 +1852,7 @@ def test_prepared_mistral5_decoder_dsa_ln_mxfp8_aliasing_overlap_cuda() -> None:
                 mx_hidden = dec_mx.scratch.final_hidden
 
                 assert torch.isfinite(mx_hidden).all(), f"Non-finite final_hidden after replay at cap={cap}"
-                if cap >= 29:
+                if cap >= crossover:
                     assert not (dec_mx.scratch.ffn_mx.scale_mma == 0xA5).any(), (
                         f"Unwritten poison in shared ffn_mx.scale_mma at cap={cap}"
                     )

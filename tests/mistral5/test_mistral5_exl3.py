@@ -961,6 +961,27 @@ def test_cpu_metadata_only_inspect_replacement_and_world_sizes(tmp_path: Path) -
     assert params.adjust_headroom_bytes(1 << 30, ctx_probe) > sm103_probe.free_bytes
 
 
+@pytest.mark.parametrize(("hidden_size", "graph_gib"), [(3072, 2), (5632, 8)])
+def test_cpu_exl3_graph_budget_after_rank_adjustment(tmp_path: Path, hidden_size: int, graph_gib: int) -> None:
+    """A Flash replacement of the Nano alias must retain the Flash graph budget."""
+    raw = _sample_hf_nemochonk_config(tiny=False)
+    raw["hidden_size"] = raw["text_config"]["hidden_size"] = hidden_size
+    (tmp_path / "config.json").write_text(json.dumps(raw), encoding="utf-8")
+    nano = next(c for c in RECIPE.checkpoints if c.alias == "nemochonk-nano")
+    checkpoint = RECIPE.inspect_replacement(tmp_path, nano)
+    assert isinstance(checkpoint, Mistral5Exl3Checkpoint)
+    params = RECIPE.parameters
+    for world_size in (1, 2):
+        context = ParameterContext(recipe=RECIPE, checkpoint=checkpoint, world_size=world_size, root=params)
+        declared = RECIPE.costs(world_size, params.speculation, checkpoint)
+        adjusted = params.adjust_rank_costs(declared, context)
+        assert declared.graph_bytes == graph_gib << 30
+        if graph_gib == 8:
+            assert adjusted.graph_bytes == params.vision.adjust_rank_costs(declared, context).graph_bytes
+        else:
+            assert adjusted.graph_bytes == declared.graph_bytes
+
+
 def test_cpu_pixtral_vision_spec_from_hf_config_nano_and_flash(tmp_path: Path) -> None:
     """PixtralVisionSpec.from_config parses nested HF vision_config/text_config and projector_hidden_act."""
     flash_raw = _sample_hf_nemochonk_config(tiny=False)

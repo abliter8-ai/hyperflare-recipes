@@ -1004,7 +1004,13 @@ class Mistral5Parameters(RecipeParameters):
             # 2D+ PixtralVisionWeights (~760 MiB) are host-mapped; ~254 KiB of 1D vision norms remain resident in VRAM.
             costs = replace(costs, vision_bytes=0)
         costs = super().adjust_rank_costs(costs, context)
-        if _is_exl3_checkpoint(context.checkpoint) and context.world_size in (1, 2):
+        est = getattr(context.checkpoint, "exl3_estimate", None)
+        is_flash_arch = (
+            (est.config.dim >= _FLASH_HIDDEN_SIZE)
+            if est is not None
+            else _is_flash_checkpoint(context.checkpoint)
+        )
+        if _is_exl3_checkpoint(context.checkpoint) and not is_flash_arch and context.world_size in (1, 2):
             graph_cap = (
                 512 << 20
                 if (context.gpus and min(gpu.total_bytes for gpu in context.gpus) <= (18 << 30))
@@ -1017,12 +1023,6 @@ class Mistral5Parameters(RecipeParameters):
         state_row_bytes = costs.state_row_bytes
         page_bytes = costs.page_bytes
         if self.localspark.mtp_local_window is not None:
-            est = getattr(context.checkpoint, "exl3_estimate", None)
-            is_flash_arch = (
-                (est.config.dim >= _FLASH_HIDDEN_SIZE)
-                if est is not None
-                else _is_flash_checkpoint(context.checkpoint)
-            )
             page_bytes = _FLASH_PLAIN_PAGE_BYTES if is_flash_arch else _NANO_PLAIN_PAGE_BYTES
             state_row_bytes += (
                 -_MTP_TRAILING_PAGES_ROW_BYTES
