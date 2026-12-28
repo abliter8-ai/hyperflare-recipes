@@ -206,6 +206,9 @@
   replicated input embeddings, HF/EXL3 `lm_head` weights (native consolidated
   `output.weight` remains in VRAM), and 2D+ `PixtralVisionWeights` tensors in
   pinned host-mapped memory and subtracts them from resident GPU weight sizing.
+  EXL3 checkpoints reject `--lm-head-quantization` and
+  `--expert-scale-compression csf`. CSF requires native MXFP4 expert scales,
+  so EXL3 checkpoint help omits the scale compression option.
 - **Flags (`Mistral5Parameters`):** `--native-dense-activations`,
   `--packed-prefill`, `--no-stream-overlap`, `--no-context-parallel`,
   `--mixed-prefill`,

@@ -542,6 +542,33 @@ def test_exl3_recipe_rejects_sm103_and_offload(tmp_path: Path) -> None:
         offload_params.validate(ctx_offload)
 
 
+def test_exl3_omits_csf_from_help_and_rejects_direct_preparation_and_load(tmp_path: Path) -> None:
+    import argparse
+    from hyperflare_recipes.recipes.mistral5.recipe import prepare
+    from hyperflare_recipes.recipes.mistral5.weights import Mistral5WeightLoader
+
+    snapshot = _write_tiny_hf_exl3_snapshot(tmp_path / "exl3")
+    native = RECIPE.checkpoints[0]
+    checkpoint = RECIPE.inspect_replacement(snapshot, native)
+    assert native.scale_compressed_device_bytes and not checkpoint.scale_compressed_device_bytes
+    params = RECIPE.parameters
+    for target, enabled in ((native, True), (checkpoint, False)):
+        parser = argparse.ArgumentParser()
+        params.expert_scale_compression.add_arguments(
+            parser, ParameterContext(recipe=RECIPE, checkpoint=target, root=params)
+        )
+        assert ("--expert-scale-compression" in parser.format_help()) is enabled
+
+    csf = replace(params, expert_scale_compression=replace(params.expert_scale_compression, encoding="csf"))
+    plan = SimpleNamespace(checkpoint=checkpoint, parameters=csf, world_size=1)
+    with pytest.raises(UsageError, match="expert-scale-compression.*EXL3"):
+        prepare(snapshot, plan, compile_forwards=False, kernel_cache=None, progress=None)
+    manifest = inspect_mistral5_checkpoint(snapshot)
+    for load in (Mistral5Weights.load, Mistral5WeightLoader):
+        with pytest.raises(ValueError, match="expert-scale-compression.*EXL3"):
+            load(manifest, "cpu", expert_scale_compression="csf")
+
+
 def test_tiny_hf_exl3_inventory_and_bytes(tmp_path: Path) -> None:
     snap = _write_tiny_hf_exl3_snapshot(tmp_path / "tiny_exl3")
     manifest = inspect_mistral5_checkpoint(snap)

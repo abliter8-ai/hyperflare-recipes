@@ -832,10 +832,6 @@ class Mistral5Parameters(RecipeParameters):
                 raise UsageError(
                     "--lm-head-quantization is not supported for Mistral 5 EXL3 checkpoints"
                 )
-            if self.expert_scale_compression.encoding is not None:
-                raise UsageError(
-                    "--expert-scale-compression is not supported for Mistral 5 EXL3 checkpoints"
-                )
         if self.draft_vocab_size is not None and context.world_size is not None and context.world_size != 1:
             raise UsageError("--draft-vocab-size is supported only for single-GPU (TP1) preparation")
         if self.steering_sidecar is not None:
