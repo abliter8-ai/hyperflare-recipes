@@ -1304,6 +1304,8 @@ class PreparedSparseMQA:
             and int(cache.key_cache.shape[2]) == 1
         )
         self._ip652_o_mx = None
+        if not self._use_union_smqa:
+            self._use_union_smqa_mx = False
         if self._use_union_smqa:
             from . import _ip652_union_smqa
             from b12x.gemm.blockscaled import MXFP8LinearWeight as _MXWO
