@@ -226,6 +226,18 @@ class UngatedMLPScratch:
         )
 
 
+_IP652_CR2_WS_CACHE: dict[int, torch.Tensor] = {}
+
+
+def _get_ip652_cr2_ws(device: torch.device) -> torch.Tensor:
+    idx = device.index or 0
+    buf = _IP652_CR2_WS_CACHE.get(idx)
+    if buf is None:
+        buf = torch.empty(16 * 1024 * 1024, dtype=torch.uint8, device=device)
+        _IP652_CR2_WS_CACHE[idx] = buf
+    return buf
+
+
 class PreparedUngatedMLP:
     """Prepared non-gated clamped squared-ReLU MLP for dense FFNs and shared experts.
 
@@ -353,7 +365,7 @@ class PreparedUngatedMLP:
                 and int(source.shape[1]) % 128 == 0
             )
             self._cr2_k = int(source.shape[1])
-            self._cr2_ws = None
+            self._cr2_ws = _get_ip652_cr2_ws(source.device) if self._ip652_fuse_cr2 else None
         else:
             assert intermediate is not None
             self.w2 = make_projection(intermediate, w2_weight, output, ".w2")
@@ -404,8 +416,7 @@ class PreparedUngatedMLP:
 
             assert self.w2_mx is not None
             mx = self.w2_mx
-            if self._cr2_ws is None:
-                self._cr2_ws = torch.empty(16 * 1024 * 1024, dtype=torch.uint8, device=source.device)
+            assert self._cr2_ws is not None, "_cr2_ws must be preallocated during preparation"
             a_vals, _, a_smma = encoded_bases
             w_vals, w_smma = self.w1.parts[0], self.w1.parts[1]
             a_sfa = a_smma.permute(3, 4, 1, 5, 2, 0).view(torch.float8_e8m0fnu)
