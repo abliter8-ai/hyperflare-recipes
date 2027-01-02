@@ -582,6 +582,7 @@ def launch_ip652_dsa_hist(
     ext = _get_ext()
     tb = _get_tie_buf(q_fp8.device)
     aw = active_width if active_width is not None else torch.empty((0,), dtype=torch.int32, device=q_fp8.device)
+    assert token_page_table.ndim == 1 or token_page_table.shape[0] == 1 or token_page_table.stride(0) == 0, "_ip652_dsa_hist requires single shared page table"
     pt0 = token_page_table[0] if token_page_table.ndim == 2 else token_page_table
     max_width_tokens = int(token_page_table.shape[-1]) * 64
     ext.run_ip652_dsa_hist(

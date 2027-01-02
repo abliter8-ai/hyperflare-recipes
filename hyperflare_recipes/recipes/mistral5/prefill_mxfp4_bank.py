@@ -151,8 +151,10 @@ def attach_mxfp4_prefill_experts(
     cfg = mxfp4_prefill_env_config()
     if cfg is None:
         return weights, None
-    if world_size != 1 or rank != 0:
-        raise ValueError("HF_IP652_MXFP4_PREFILL_DIR currently supports TP=1 only")
+    if world_size not in (1, 2) or not (0 <= rank < world_size):
+        raise ValueError(f"HF_IP652_MXFP4_PREFILL_DIR supports TP=1/2 only, got world_size={world_size} rank={rank}")
+    if world_size > 1 and os.environ.get("IP652_W4A8_WS", "0").strip() == "1":
+        raise ValueError("IP652_W4A8_WS=1 currently supports TP=1 only; unset IP652_W4A8_WS for TP=2 b12x w4a8_mx")
     if int(model_cfg.moe.num_experts) != EXPECTED_NUM_EXPERTS:
         raise ValueError(f"Expected {EXPECTED_NUM_EXPERTS} experts, got {model_cfg.moe.num_experts}")
     if int(model_cfg.moe.expert_latent_dim) != EXPECTED_LATENT_DIM:
@@ -191,13 +193,18 @@ def attach_mxfp4_prefill_experts(
         io_dtype=torch.bfloat16,
         relu2_clamp_scale=EXPECTED_CLAMP_SCALE,
     )
+    inter_local = EXPECTED_INTER_DIM // world_size
+    if EXPECTED_INTER_DIM % world_size != 0 or inter_local % 128 != 0:
+        raise ValueError(f"TP={world_size} inter_local={inter_local} must be divisible by 128")
+    i0 = rank * inter_local
+    i1 = i0 + inter_local
     weight_plan = moe.plan_weights(
         source=moe.PackedSource(format="fp4_e8m0_k32", w13_layout="w13"),
         activation=activation,
         geometry=moe.MoEGeometry(
             num_experts=EXPECTED_NUM_EXPERTS,
             hidden_size=EXPECTED_LATENT_DIM,
-            intermediate_size=EXPECTED_INTER_DIM,
+            intermediate_size=inter_local,
         ),
     )
 
@@ -229,7 +236,16 @@ def attach_mxfp4_prefill_experts(
             pass
         return -1.0
 
-    def _read_tensor_into(key: str, dst_gpu: torch.Tensor, cpu_buf: torch.Tensor, cpu_mv: memoryview) -> None:
+    def _read_tensor_into(
+        key: str,
+        dst_gpu: torch.Tensor,
+        cpu_buf: torch.Tensor,
+        cpu_mv: memoryview,
+        *,
+        full_shape: tuple[int, ...] | None = None,
+        row_slice: slice | None = None,
+        col_slice: slice | None = None,
+    ) -> None:
         if key not in wm:
             raise KeyError(f"Missing upstream MXFP4 tensor key: {key}")
         fn = wm[key]
@@ -237,12 +253,11 @@ def attach_mxfp4_prefill_experts(
         meta_t = hdr[key]
         if meta_t["dtype"] != "U8":
             raise ValueError(f"{key}: expected safetensors dtype U8, got {meta_t['dtype']}")
+        exp_full = tuple(dst_gpu.shape) if full_shape is None else full_shape
+        if tuple(meta_t["shape"]) != exp_full:
+            raise ValueError(f"{key}: expected shape {exp_full}, got {meta_t['shape']}")
         s_off, e_off = meta_t["data_offsets"]
         nbytes = int(e_off - s_off)
-        if nbytes != int(dst_gpu.numel()):
-            raise ValueError(f"{key}: expected {dst_gpu.numel()} bytes, got {nbytes}")
-        if tuple(meta_t["shape"]) != tuple(dst_gpu.shape):
-            raise ValueError(f"{key}: expected shape {tuple(dst_gpu.shape)}, got {meta_t['shape']}")
         fd = shard_fds[fn]
         mv_slice = cpu_mv[:nbytes]
         pos = 0
@@ -252,7 +267,16 @@ def attach_mxfp4_prefill_experts(
                 raise IOError(f"Unexpected EOF reading {key} from {fn}")
             mv_slice[pos : pos + len(chunk)] = chunk
             pos += len(chunk)
-        dst_gpu.copy_(cpu_buf[:nbytes].view(dst_gpu.shape), non_blocking=False)
+        if row_slice is None and col_slice is None:
+            if nbytes != int(dst_gpu.numel()):
+                raise ValueError(f"{key}: expected {dst_gpu.numel()} bytes, got {nbytes}")
+            dst_gpu.copy_(cpu_buf[:nbytes].view(dst_gpu.shape), non_blocking=False)
+        else:
+            full_t = cpu_buf[:nbytes].view(exp_full)
+            part = full_t[row_slice if row_slice is not None else slice(None), col_slice if col_slice is not None else slice(None)].contiguous()
+            if tuple(part.shape) != tuple(dst_gpu.shape):
+                raise ValueError(f"{key}: sliced shape {tuple(part.shape)} != dst {tuple(dst_gpu.shape)}")
+            dst_gpu.copy_(part, non_blocking=False)
 
     t_start = time.monotonic()
     new_blocks = list(weights.blocks)
@@ -278,18 +302,21 @@ def attach_mxfp4_prefill_experts(
             tl0 = time.monotonic()
             _use_ws = os.environ.get("IP652_W4A8_WS", "0").strip() == "1"
             # Pre-allocate in unified memory; prepare_experts_weights repacks in place.
-            w1 = persistent_empty((E, I, D // 2), torch.uint8, device) if _use_ws else torch.empty((E, I, D // 2), dtype=torch.uint8, device=device)
-            s1 = torch.empty((E, I, D // 32), dtype=torch.uint8, device=device)
-            w2 = persistent_empty((E, D, I // 2), torch.uint8, device=device) if _use_ws else torch.empty((E, D, I // 2), dtype=torch.uint8, device=device)
-            s2 = torch.empty((E, D, I // 32), dtype=torch.uint8, device=device)
+            w1 = persistent_empty((E, inter_local, D // 2), torch.uint8, device) if _use_ws else torch.empty((E, inter_local, D // 2), dtype=torch.uint8, device=device)
+            s1 = torch.empty((E, inter_local, D // 32), dtype=torch.uint8, device=device)
+            w2 = persistent_empty((E, D, inter_local // 2), torch.uint8, device=device) if _use_ws else torch.empty((E, D, inter_local // 2), dtype=torch.uint8, device=device)
+            s2 = torch.empty((E, D, inter_local // 32), dtype=torch.uint8, device=device)
             touched_ranges: dict[str, tuple[int, int]] = {}
             for e in range(E):
                 ep = f"layers.{ulid}.experts.{e}"
-                for suf, dst in (
-                    ("w1.weight", w1[e]),
-                    ("w1.weight_scale", s1[e]),
-                    ("w2.weight", w2[e]),
-                    ("w2.weight_scale", s2[e]),
+                _rs_w1 = slice(i0, i1) if world_size > 1 else None
+                _cs_w2 = slice(i0 // 2, i1 // 2) if world_size > 1 else None
+                _cs_s2 = slice(i0 // 32, i1 // 32) if world_size > 1 else None
+                for suf, dst, fsh, rs, cs in (
+                    ("w1.weight", w1[e], (I, D // 2), _rs_w1, None),
+                    ("w1.weight_scale", s1[e], (I, D // 32), _rs_w1, None),
+                    ("w2.weight", w2[e], (D, I // 2), None, _cs_w2),
+                    ("w2.weight_scale", s2[e], (D, I // 32), None, _cs_s2),
                 ):
                     key = f"{ep}.{suf}"
                     fn = wm[key]
@@ -298,7 +325,7 @@ def attach_mxfp4_prefill_experts(
                     a0, a1 = data_base + s_off, data_base + e_off
                     prev = touched_ranges.get(fn)
                     touched_ranges[fn] = (a0, a1) if prev is None else (min(prev[0], a0), max(prev[1], a1))
-                    _read_tensor_into(key, dst, cpu_stage, cpu_mv)
+                    _read_tensor_into(key, dst, cpu_stage, cpu_mv, full_shape=fsh, row_slice=rs, col_slice=cs)
             # Evict the layer's source bytes from Linux page cache immediately.
             for fn, (a0, a1) in touched_ranges.items():
                 if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
@@ -371,7 +398,7 @@ def attach_mxfp4_prefill_experts(
 
     dt = time.monotonic() - t_start
     print(
-        f"[ip652-mxfp4-bank] Ready: {len(target_ranks)} layers, {loaded_bytes/(1<<30):.3f} GiB "
+        f"[ip652-mxfp4-bank] Ready (TP={world_size} rank={rank}, inter_local={inter_local}): {len(target_ranks)} layers, {loaded_bytes/(1<<30):.3f} GiB "
         f"resident in {dt:.2f}s (decode/verify banks untouched on EXL3).",
         flush=True,
     )
