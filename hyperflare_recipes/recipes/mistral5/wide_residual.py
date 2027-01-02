@@ -62,6 +62,27 @@ class MXFP8Activation:
         )
 
 
+_IP652_SHARED_MX_CACHE: dict[tuple[int, str, int, int], MXFP8Activation] = {}
+
+
+def get_shared_mxfp8_activation(
+    tag: str,
+    tokens: int,
+    hidden: int,
+    device: torch.device | str,
+) -> MXFP8Activation:
+    """Return a reusable MXFP8Activation buffer shared across sequential layers of the same shape."""
+    dev = torch.device(device)
+    if dev.type != "cuda":
+        return allocate_mxfp8_activation(tokens, hidden, dev)
+    key = (dev.index or 0, str(tag), int(tokens), int(hidden))
+    buf = _IP652_SHARED_MX_CACHE.get(key)
+    if buf is None:
+        buf = allocate_mxfp8_activation(tokens, hidden, dev)
+        _IP652_SHARED_MX_CACHE[key] = buf
+    return buf
+
+
 def allocate_mxfp8_activation(
     tokens: int,
     hidden: int,

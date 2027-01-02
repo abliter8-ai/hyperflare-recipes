@@ -468,6 +468,26 @@ class LatentMoEScratch:
         )
 
 
+_IP652_SHARED_LAT_CACHE: dict[tuple[int, int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _get_shared_ip652_lat(tokens: int, lat_d: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    if device.type != "cuda":
+        return (
+            torch.empty((tokens, lat_d), dtype=torch.float8_e4m3fn, device=device),
+            torch.empty((tokens, lat_d // 32), dtype=torch.uint8, device=device),
+        )
+    key = (device.index or 0, int(tokens), int(lat_d))
+    pair = _IP652_SHARED_LAT_CACHE.get(key)
+    if pair is None:
+        pair = (
+            torch.empty((tokens, lat_d), dtype=torch.float8_e4m3fn, device=device),
+            torch.empty((tokens, lat_d // 32), dtype=torch.uint8, device=device),
+        )
+        _IP652_SHARED_LAT_CACHE[key] = pair
+    return pair
+
+
 class PreparedLatentMoE:
     """Prepared Mistral 5 Shortcut Latent MoE with decoupled routed and shared execution.
 
@@ -626,8 +646,7 @@ class PreparedLatentMoE:
             if is_offloaded or has_tp or _lat_d != 768 or self.device.type != "cuda":
                 raise ValueError("IP652WSBank requires TP=1, on-device CUDA, latent_dim=768")
         if self._ip652_moe_ext_route or self._is_ip652_ws:
-            self._ip652_lat_q = torch.empty((self.tokens, _lat_d), dtype=torch.float8_e4m3fn, device=self.device)
-            self._ip652_lat_s = torch.empty((self.tokens, _lat_d // 32), dtype=torch.uint8, device=self.device)
+            self._ip652_lat_q, self._ip652_lat_s = _get_shared_ip652_lat(self.tokens, _lat_d, self.device)
             self._ip652_q_grid = (triton.cdiv(self.tokens, 8), 1, 1)
             self._ip652_q_opts = dict(D=_lat_d, BM=8, num_warps=8, HAS_RSTD=self._ip652_fold_sc_rstd)
             self._ip652_q_compiled = prepare_triton(

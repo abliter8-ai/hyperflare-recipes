@@ -554,7 +554,8 @@ class PreparedDSAIndexer:
                 and self.tokens >= 1024
                 and source.is_cuda
             )
-            self._ip652_q_mx = _alloc_mx(self.tokens, self.hidden, self.device) if self._ip652_fused_dsa_ln else None
+            from .wide_residual import get_shared_mxfp8_activation as _get_shared_mx
+            self._ip652_q_mx = _get_shared_mx("dsa_q_mx", self.tokens, self.hidden, self.device) if self._ip652_fused_dsa_ln else None
             self.proj_q = QuantizedProjection(
                 scratch.q_normed,
                 weights.wq_b,
@@ -1316,8 +1317,8 @@ class PreparedSparseMQA:
                 and isinstance(weights.wo, _MXWO)
             )
             if self._use_union_smqa_mx:
-                from .wide_residual import allocate_mxfp8_activation as _alloc_omx
-                self._ip652_o_mx = _alloc_omx(self.tokens, self.q_size, self.device)
+                from .wide_residual import get_shared_mxfp8_activation as _get_shared_omx
+                self._ip652_o_mx = _get_shared_omx("smqa_o_mx", self.tokens, self.q_size, self.device)
                 _ip652_union_smqa.get_ext_mx()
             else:
                 _ip652_union_smqa.get_ext()
