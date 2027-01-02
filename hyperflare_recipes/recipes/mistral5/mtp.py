@@ -1325,6 +1325,8 @@ def _lm_head_out_features(lm_head: object) -> int:
 
 def _lm_head_device(lm_head: object) -> torch.device:
     """Return device for a BF16 tensor or packed b12x vocabulary head."""
+    if hasattr(lm_head, "device") and isinstance(lm_head.device, torch.device):
+        return lm_head.device
     if isinstance(lm_head, torch.Tensor):
         return lm_head.device
     values = getattr(lm_head, "values", None)
@@ -1612,8 +1614,43 @@ class _MTPLane(_MTPCacheWriteLane):
         )
 
         # Optional FP32 lm_head projection (decode lane always prepares it when lm_head is given).
+        from .rabitq_head import DraftVocabHead
         self.logits_rounded: torch.Tensor | None = None
-        if lm_head is not None:
+        self.draft_logits_compact: torch.Tensor | None = None
+        self._draft_columns: torch.Tensor | None = None
+        self._draft_real_n: int = 0
+        if lm_head is not None and isinstance(lm_head, DraftVocabHead):
+            local_vocab = lm_head.full_out_features
+            logits_dtype = torch.float32 if config.unemb_logits_in_fp32 else torch.bfloat16
+            self.logits = torch.full((rows, local_vocab), float("-inf"), dtype=logits_dtype, device=device)
+            self._draft_columns = lm_head.columns
+            self._draft_real_n = lm_head.real_count
+            inner_w = lm_head.weight
+            if inner_w is None:
+                self.lm_head_proj = None
+            else:
+                compact_n = _lm_head_out_features(inner_w)
+                self.draft_logits_compact = torch.zeros((rows, compact_n), dtype=logits_dtype, device=device)
+                if isinstance(inner_w, torch.Tensor):
+                    self.lm_head_proj = UnquantizedProjection(
+                        self.output_hidden, inner_w, self.draft_logits_compact,
+                        session=session, name=f"{name}.lm_head",
+                    )
+                elif logits_dtype == torch.float32:
+                    self.logits_rounded = torch.zeros((rows, compact_n), dtype=torch.bfloat16, device=device)
+                    self.lm_head_proj = WidenedQuantizedProjection(
+                        self.output_hidden, inner_w, self.draft_logits_compact,
+                        session=session, name=f"{name}.lm_head",
+                        activation_mode="a16", workspace=workspace, rounded=self.logits_rounded,
+                    )
+                else:
+                    self.lm_head_proj = QuantizedProjection(
+                        self.output_hidden, inner_w, self.draft_logits_compact,
+                        session=session, name=f"{name}.lm_head",
+                        activation_mode="a16", workspace=workspace,
+                    )
+            self.draft_tokens_step: torch.Tensor | None = torch.zeros((rows,), dtype=torch.int64, device=device)
+        elif lm_head is not None:
             local_vocab = _lm_head_out_features(lm_head)
             logits_dtype = torch.float32 if config.unemb_logits_in_fp32 else torch.bfloat16
             self.logits = torch.zeros((rows, local_vocab), dtype=logits_dtype, device=device)
@@ -1985,6 +2022,7 @@ class _MTPLane(_MTPCacheWriteLane):
             self.reduced_shared_out,
             self.output_hidden,
             self.logits_rounded,
+            self.draft_logits_compact,
             self.logits,
             self.draft_tokens_step,
             # Exclude metadata.request_ids: initialized once to arange(rows) for decode and never rewritten per call.
@@ -2262,6 +2300,8 @@ class _MTPLane(_MTPCacheWriteLane):
 
         if compute_logits and self.lm_head_proj is not None:
             self.lm_head_proj(self.output_hidden)
+            if self._draft_columns is not None and self.draft_logits_compact is not None:
+                self.logits.index_copy_(1, self._draft_columns, self.draft_logits_compact[:, :self._draft_real_n])
 
 
 # ---------------------------------------------------------------------------

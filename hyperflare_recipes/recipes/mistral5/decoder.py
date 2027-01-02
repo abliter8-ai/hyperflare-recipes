@@ -15,10 +15,7 @@ from b12x.preparation import PreparationSession
 
 from hyperflare_recipes.components import side_streams, sm103_projection
 from hyperflare_recipes.components.collectives import PreparedAllReduce, _collective_reserve_sms
-from hyperflare_recipes.components.dense_epilogues import (
-    SWIGLU_QUANT_MIN_AUTO_ROWS,
-    uses_quantized_dense_activation,
-)
+from hyperflare_recipes.components.dense_epilogues import uses_quantized_dense_activation
 from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.steering import LayerSteeringV2, project_subspace_steering
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
@@ -543,7 +540,10 @@ def _decoder_moe_reserve_sms(
 ) -> int:
     """Return SMs reserved from overlapped routed MoE for collectives and concurrent mixers."""
     if stream_overlap and mode != "prefill" and device.type == "cuda":
-        sm_count = int(torch.cuda.get_device_properties(device).multi_processor_count)
+        props = torch.cuda.get_device_properties(device)
+        if (int(props.major), int(props.minor)) == (12, 1):
+            return collective_sms
+        sm_count = int(props.multi_processor_count)
         return max(collective_sms, max(4, sm_count // 4))
     return collective_sms
 
@@ -622,7 +622,9 @@ def decoder_needs_tiered_prefill_acc(
 
 
 def _is_mxfp8_weight(weight) -> bool:
-    return not isinstance(weight, torch.Tensor)
+    from b12x.gemm.blockscaled import MXFP8LinearWeight
+
+    return isinstance(weight, MXFP8LinearWeight)
 
 
 def _steer_residual_update(
@@ -881,22 +883,41 @@ class PreparedMistral5Decoder:
 
         first_block = weights.blocks[0]
         first_sc_logit, first_sc_norm = _block_shortcut_read(first_block)
+        import os as _os_lw
+        _lazy_wide = (mode == "prefill" and _os_lw.environ.get("IP652_LAZY_WIDE_WRITE", "0") == "1")
+        _fused_db_1p = (mode == "prefill" and _os_lw.environ.get("IP652_FUSED_DB_1P", "0") == "1")
+        _fused_db = _fused_db_1p or (mode == "prefill" and _os_lw.environ.get("IP652_FUSED_DB", "0") == "1")
+        self._ip652_rstd_buf = torch.empty((self.tokens,), dtype=torch.float32, device=self.device) if _fused_db_1p else None
+        self._ip652_rstd2_buf = torch.empty((self.tokens,), dtype=torch.float32, device=self.device) if _fused_db_1p else None
+        _prev_fdb_rstd2 = False
+        if self._ip652_rstd_buf is not None:
+            from b12x._lib.dense_gemm.compile import set_ip652_row_scale_tensor
+            set_ip652_row_scale_tensor(self._ip652_rstd_buf)
+        self._ip652_lazy_wide = _lazy_wide
+        self._ip652_fused_db = _fused_db
         self._first_emit_mixer_mxfp8 = _block_mixer_emit_mxfp8(first_block)
         self._first_has_shortcut = first_sc_logit is not None
+        _first_fdb = _fused_db and first_block.spec.is_gdp and self._first_emit_mixer_mxfp8
+        self._first_fdb = _first_fdb
         self.entry_read = PreparedWideWriteDualRead(
             self.scratch.streams,
             first_block.attention_connection.read_logit,
             first_block.attention_norm,
             max_forget=max_forget,
             eps_1=eps,
-            store_normed_1=True,
+            store_normed_1=not _first_fdb,
             emit_mxfp8_1=self._first_emit_mixer_mxfp8,
             read_logit_2=first_sc_logit,
             norm_weight_2=first_sc_norm,
             eps_2=eps,
             store_normed_2=True,
             emit_mxfp8_2=False,
+            decay_beta_weight=first_block.mixer.w_decay_beta if _first_fdb else None,
+            decay_beta_out=self.scratch.gdp.decay_beta if _first_fdb else None,
+            rstd_out=self._ip652_rstd_buf if _first_fdb else None,
+            rstd2_out=self._ip652_rstd2_buf if (_first_fdb and first_sc_logit is not None) else None,
         )
+        _prev_fdb_rstd2 = bool(_first_fdb and first_sc_logit is not None)
 
         mqa_mode = "prefill" if mode == "prefill" else "decode"
         mixer_mx_rows = (
@@ -993,6 +1014,7 @@ class PreparedMistral5Decoder:
                         eps_1=eps,
                         store_normed_1=not ffn_emit_mxfp8,
                         emit_mxfp8_1=ffn_emit_mxfp8,
+                        store_streams=not _lazy_wide,
                     )
                     dense_ffn = PreparedUngatedMLP(
                         self.scratch.ffn_in,
@@ -1032,6 +1054,7 @@ class PreparedMistral5Decoder:
                         eps_1=eps,
                         store_normed_1=not ffn_emit_mxfp8,
                         emit_mxfp8_1=ffn_emit_mxfp8,
+                        store_streams=not _lazy_wide,
                     )
                     moe_layer = PreparedLatentMoE(
                         block_w.ffn,
@@ -1051,9 +1074,12 @@ class PreparedMistral5Decoder:
                         reserve_sms=moe_reserve_sms,
                         runtime=runtime,
                         coordinator=coordinator,
+                        shortcut_rstd=self._ip652_rstd2_buf if _prev_fdb_rstd2 else None,
+                        shortcut_norm_weight=_block_shortcut_read(block_w)[1] if _prev_fdb_rstd2 else None,
                     )
                     if self.stream_overlap:
-                        if isinstance(moe_workspace, ScratchArena):
+                        # ip652-w4a8-ws-v1-dec
+                        if isinstance(moe_workspace, ScratchArena) and getattr(moe_layer.experts, "plan", None) is not None:
                             if isinstance(mixer, PreparedSparseMQA):
                                 for plan, rt in mixer.collective_plans():
                                     moe_workspace.register_parallel(
@@ -1096,10 +1122,15 @@ class PreparedMistral5Decoder:
                 next_sc_logit, next_sc_norm = None, None
 
             if spec.is_moe:
+                # ip652-stepH-v1-dec
                 assert block_w.ffn_connection is not None
                 end_conn = block_w.ffn_connection
-                end_update = self.scratch.moe.routed_output
-                end_extra = self.scratch.moe.reduced_shared_output
+                if _os_lw.environ.get("IP652_FUSE_UP_ADD") == "1" and self.world_size == 1 and mode == "prefill":
+                    end_update = self.scratch.moe.reduced_shared_output
+                    end_extra = None
+                else:
+                    end_update = self.scratch.moe.routed_output
+                    end_extra = self.scratch.moe.reduced_shared_output
             elif spec.is_dense_ffn:
                 assert block_w.ffn_connection is not None
                 end_conn = block_w.ffn_connection
@@ -1110,6 +1141,12 @@ class PreparedMistral5Decoder:
                 end_update = self.scratch.gdp.reduced_output if spec.is_gdp else self.scratch.sparse_mqa.reduced_output
                 end_extra = None
 
+            _next_fdb = (
+                _fused_db
+                and (idx + 1 < num_blocks)
+                and weights.blocks[idx + 1].spec.is_gdp
+                and next_emit_mxfp8
+            )
             end_write_next_read = PreparedWideWriteDualRead(
                 self.scratch.streams,
                 next_read_logit_1,
@@ -1120,14 +1157,26 @@ class PreparedMistral5Decoder:
                 retention_logit=end_conn.retention_logit,
                 max_forget=max_forget,
                 eps_1=eps,
-                store_normed_1=True,
+                store_normed_1=not _next_fdb,
                 emit_mxfp8_1=next_emit_mxfp8,
                 read_logit_2=next_sc_logit,
                 norm_weight_2=next_sc_norm,
                 eps_2=eps,
                 store_normed_2=True,
                 emit_mxfp8_2=False,
+                prev_update=(
+                    (self.scratch.gdp.reduced_output if spec.is_gdp else self.scratch.sparse_mqa.reduced_output)
+                    if (_lazy_wide and spec.has_ffn)
+                    else None
+                ),
+                prev_write_logit=block_w.attention_connection.write_logit if (_lazy_wide and spec.has_ffn) else None,
+                prev_retention_logit=block_w.attention_connection.retention_logit if (_lazy_wide and spec.has_ffn) else None,
+                decay_beta_weight=weights.blocks[idx + 1].mixer.w_decay_beta if _next_fdb else None,
+                decay_beta_out=self.scratch.gdp.decay_beta if _next_fdb else None,
+                rstd_out=self._ip652_rstd_buf if _next_fdb else None,
+                rstd2_out=self._ip652_rstd2_buf if (_next_fdb and next_sc_logit is not None) else None,
             )
+            _prev_fdb_rstd2 = bool(_next_fdb and next_sc_logit is not None and _os_lw.environ.get("IP652_FDB_NO_RSTD2") != "1")
             prepared_blocks.append(
                 _PreparedBlock(
                     spec=spec,
@@ -1229,6 +1278,9 @@ class PreparedMistral5Decoder:
         meta = self.metadata
         if gdp_records is not None and gdp_records is not self.gdp_records:
             raise ValueError("Bound PreparedMistral5Decoder uses the GDPMultiLayerRecords bound at preparation")
+        if self._ip652_rstd_buf is not None:
+            from b12x._lib.dense_gemm.compile import set_ip652_row_scale_tensor
+            set_ip652_row_scale_tensor(self._ip652_rstd_buf)
         scratch = self.scratch
         launch_triton(
             _expand_embedding_kernel,
@@ -1247,11 +1299,12 @@ class PreparedMistral5Decoder:
         streams = scratch.streams
         _, (mixer_in, mixer_mx), second = self.entry_read(
             streams,
-            out_1=scratch.mixer_in,
+            out_1=None if self._first_fdb else scratch.mixer_in,
             mxfp8_out_1=scratch.mixer_mx if self._first_emit_mixer_mxfp8 else None,
             out_2=scratch.shortcut_in if self._first_has_shortcut else None,
         )
-        assert mixer_in is not None
+        if mixer_in is None:
+            mixer_in = scratch.mixer_in
         shortcut_in = None if second is None else second[0]
         last_idx = len(self.blocks) - 1
         token_scale = meta.steering_scale
@@ -1269,6 +1322,8 @@ class PreparedMistral5Decoder:
                         scratch.moe.expert_out if block.moe.has_routed_collective else scratch.moe.routed_output
                     ]
                     block.routed_task.launch(streams, side_inputs, side_outputs)
+                elif getattr(block.moe, "_ip652_fuse_up_add", False):
+                    routed_out = block.moe.run_routed_local(shortcut_in)
                 else:
                     routed_out = block.moe.run_routed(shortcut_in)
 
@@ -1289,6 +1344,7 @@ class PreparedMistral5Decoder:
                 assert token_scale is not None
                 mixer_out = _steer_residual_update(mixer_out, block.steering, token_scale)
 
+            prev_mixer_out = mixer_out if (self._ip652_lazy_wide and spec.has_ffn) else None
             if spec.has_ffn:
                 assert block.mixer_write_ffn_read is not None
                 streams, (ffn_in, ffn_mx), _ = block.mixer_write_ffn_read(
@@ -1327,8 +1383,12 @@ class PreparedMistral5Decoder:
                             routed_out = block.moe.finish_routed(side_outputs[0])
                         else:
                             routed_out = side_outputs[0]
-                    end_update = routed_out
-                    end_extra = shared_out
+                    if getattr(block.moe, "_ip652_fuse_up_add", False) and block.routed_task is None:
+                        end_update = block.moe.finish_routed_add(routed_out, shared_out)
+                        end_extra = None
+                    else:
+                        end_update = routed_out
+                        end_extra = shared_out
                 if block.steering is not None:
                     assert token_scale is not None
                     end_update = _steer_residual_update(end_update, block.steering, token_scale)
@@ -1338,7 +1398,7 @@ class PreparedMistral5Decoder:
                 end_update = mixer_out
                 end_extra = None
 
-            out_1_dst = scratch.final_hidden if idx == last_idx else scratch.mixer_in
+            out_1_dst = scratch.final_hidden if idx == last_idx else (None if block.end_write_next_read._ip652_fused_db else scratch.mixer_in)
             streams, (next_in, next_mx), next_second = block.end_write_next_read(
                 streams,
                 end_update,
@@ -1347,7 +1407,10 @@ class PreparedMistral5Decoder:
                 out_1=out_1_dst,
                 mxfp8_out_1=scratch.mixer_mx if block.next_emit_mixer_mxfp8 else None,
                 out_2=scratch.shortcut_in if block.next_has_shortcut else None,
+                prev_update=prev_mixer_out,
             )
+            if next_in is None:
+                next_in = scratch.mixer_in
             assert next_in is not None
             mixer_in = next_in
             mixer_mx = next_mx

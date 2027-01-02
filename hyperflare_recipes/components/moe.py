@@ -153,12 +153,34 @@ def record_routed_expert_tensors(experts) -> None:
             "micro_w13_global_scale", "micro_w2_global_scale", "gate_suh", "up_suh",
             "intermediate_rotations", "intermediate_sign_table",
             "intermediate_sign_patterns", "down_svh", "fc1_trellis_pair_modes",
-            "fc2_trellis_pair_modes",
+            "fc2_trellis_pair_modes", "global_to_combined", "descriptor_map",
         ):
             tensor = getattr(representation.value, field, None)
             if tensor is not None and not tensor.is_meta:
                 record_numeric_tensor(tensor)
-        if getattr(representation.value, "trellis", None) is not None:
+        trellis_state = getattr(representation.value, "trellis", None)
+        if trellis_state is not None:
+            for field in (
+                "gate_suh", "up_suh", "intermediate_rotations", "intermediate_sign_table",
+                "intermediate_sign_patterns", "down_svh", "fc1_pair_modes", "fc2_pair_modes",
+            ):
+                tensor = getattr(trellis_state, field, None)
+                if tensor is not None and not tensor.is_meta:
+                    record_numeric_tensor(tensor)
+        rotations = getattr(representation.value, "rotations", None)
+        if rotations is not None:
+            for field in ("intermediate", "gate_suh", "up_suh", "down_svh"):
+                tensor = getattr(rotations, field, None)
+                if tensor is not None and not tensor.is_meta:
+                    record_numeric_tensor(tensor)
+        tiers = getattr(representation.value, "tiers", None)
+        if isinstance(tiers, (tuple, list)):
+            for tier in tiers:
+                for field in ("w13_global_scale", "w2_global_scale"):
+                    tensor = getattr(tier, field, None)
+                    if tensor is not None and not tensor.is_meta:
+                        record_numeric_tensor(tensor)
+        if trellis_state is not None or tiers is not None:
             from b12x.quantization import (
                 lut_e4m3_direct_table_resident,
                 lut_e4m3_value_table_resident,
@@ -349,6 +371,33 @@ class PreparedRouter:
             ("correction_bias", correction_bias), ("image_correction_bias", image_correction_bias),
             ("image_mask", image_mask), ("num_valid_tokens", num_valid_tokens)) if value is not None}
         self.shape, self.stride = logits.shape, logits.stride()
+        # ip652-fast-route-topk-v2
+        import os as _os_rt
+        self._ip652_fast_rt = (
+            _os_rt.environ.get("IP652_FAST_ROUTE_TOPK", "0").strip() == "1"
+            and tokens >= 1024
+            and experts == 512
+            and int(shape[1]) == 10
+            and score_func == "sigmoid"
+            and bool(renormalize)
+            and correction_bias is not None
+            and image_correction_bias is None
+            and image_mask is None
+            and logits.dtype in (torch.float32, torch.bfloat16)
+            and correction_bias.dtype in (torch.float32, torch.bfloat16)
+            and correction_bias.stride(0) == 1
+            and logits.stride(0) % 4 == 0
+            and logits.device.type == "cuda"
+            and (num_valid_tokens is None or (
+                num_valid_tokens.numel() == 1
+                and num_valid_tokens.dtype in (torch.int32, torch.int64)
+                and num_valid_tokens.device == logits.device
+            ))
+        )
+        self._ip652_rt_scale = float(routed_scaling_factor)
+        if self._ip652_fast_rt:
+            from hyperflare_recipes.recipes.mistral5._ip652_route_topk import _get_ext as _rt_ext
+            _rt_ext()
         self.plan = fused_moe.plan_route_topk(fused_moe.RouteTopKInvocation(
             num_tokens=tokens, num_experts=experts, top_k=shape[1], logits_dtype=str(logits.dtype).removeprefix("torch."),
             score_func=score_func, renormalize=renormalize, routed_scaling_factor=routed_scaling_factor,
@@ -399,8 +448,25 @@ class PreparedRouter:
         if scratch is None:
             scratch = self.empty_routes()
             options = self.runtime_options(image_mask=image_mask, num_valid_tokens=num_valid_tokens)
-        fused_moe.route_topk(self.plan, logits, scratch.selected_logits,
-                             scratch.ids, scratch.weights, **options)
+        if (
+            getattr(self, "_ip652_fast_rt", False)
+            and "image_mask" not in options
+            and "image_correction_bias" not in options
+            and "correction_bias" in options
+        ):
+            from hyperflare_recipes.recipes.mistral5._ip652_route_topk import launch_fast_route_topk
+            launch_fast_route_topk(
+                logits,
+                options["correction_bias"],
+                scratch.selected_logits,
+                scratch.ids,
+                scratch.weights,
+                self._ip652_rt_scale,
+                num_valid_tokens=options.get("num_valid_tokens"),
+            )
+        else:
+            fused_moe.route_topk(self.plan, logits, scratch.selected_logits,
+                                 scratch.ids, scratch.weights, **options)
         if self.scratch is None:
             return scratch
 

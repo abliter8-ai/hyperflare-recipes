@@ -555,6 +555,49 @@ class PreparedGDP:
                     "checkpoint_export=True requires checkpoint_state_indices and checkpoint_offsets in GDPMetadata"
                 )
         self.speculative_tokens = speculative_tokens
+        import os as _os
+        self._ip652_fused_db = (
+            (_os.environ.get("IP652_FUSED_DB", "0") == "1" or _os.environ.get("IP652_FUSED_DB_1P", "0") == "1")
+            and mode == "prefill"
+            and encoded is not None
+            and int(weights.w_decay_beta.shape[0]) <= 128
+            and scratch.decay_beta.dtype == torch.float32
+        )
+        self._ip652_fuse_conv_gdp = (
+            _os.environ.get("IP652_FUSE_CONV_GDP", "0") == "1"
+            and mode == "prefill"
+            and not self.checkpoint_export
+            and self.num_householder == 3
+            and config.conv_kernel_size == 4
+        )
+        self._ip652_conv_w_t = None
+        if self._ip652_fuse_conv_gdp:
+            self._ip652_conv_w_t = weights.conv1d.t().contiguous()
+            from b12x.sequence.gdp_prefill._fused_conv import fused_short_conv_gdp_prefill
+            _a0, _b0 = self._split_decay_beta(scratch.decay_beta)
+            # Pre-compile CuTe + Triton kernels and allocate scratch while num_seqs==0
+            fused_short_conv_gdp_prefill(
+                qkv_gate=scratch.projected_qkv_gate,
+                conv_w_t=self._ip652_conv_w_t,
+                conv_state=state.conv_state,
+                state_slot_ids=metadata.state_slot_ids,
+                state_is_fresh=metadata.state_is_fresh,
+                a=_a0,
+                b=_b0,
+                A_log=weights.A_log,
+                dt_bias=weights.dt_bias,
+                recurrent_state=state.recurrent_state,
+                cu_seqlens=metadata.query_start_loc,
+                initial_state_indices=metadata.initial_state_indices,
+                final_state_indices=metadata.final_state_indices,
+                num_seqs=metadata.num_seqs,
+                output=scratch.recurrence,
+                heads=self.local_heads,
+                num_householder=self.num_householder,
+                scale=self.scale,
+                eps=self.l2_eps,
+                decay_lower_bound=self.decay_lower_bound,
+            )
 
         for tensor in (weights.conv1d, weights.A_log, weights.dt_bias, weights.o_norm):
             record_numeric_tensor(tensor)
@@ -733,7 +776,9 @@ class PreparedGDP:
             )
 
         self.o_norm_weight = weights.o_norm.view(self.local_heads, self.v_head_dim)
-        wo_is_quantized = not isinstance(weights.wo, torch.Tensor)
+        from b12x.gemm.blockscaled import MXFP8LinearWeight
+
+        wo_is_quantized = isinstance(weights.wo, MXFP8LinearWeight)
         use_gated_mx = (
             wo_is_quantized
             and scratch.gated_mx is not None
@@ -903,111 +948,135 @@ class PreparedGDP:
             projected_qkv = qkv_gate[:, : self.conv_dim]
             gate = qkv_gate[:, self.conv_dim :].view(self.tokens, self.local_heads, self.v_head_dim)
 
-            convolved = torch.empty((self.tokens, self.conv_dim), dtype=torch.bfloat16, device=source.device)
-            gathered, request_ids = (
-                torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
-                for shape, stride, dtype in self._conv_scratch_layouts
-            )
-            short_conv_out(
-                projected_qkv,
-                self.weights.conv1d,
-                meta.query_start_loc,
-                meta.state_slot_ids,
-                meta.state_is_fresh,
-                meta.num_accepted_tokens,
-                meta.state_is_fresh,
-                meta.num_seqs,
-                meta.num_tokens,
-                self.state.conv_state,
-                convolved,
-                gathered,
-                request_ids,
-                None,
-                self.conv_plan.handle,
-            )
-
-            q_view, k_view, v_view = self._split_qkv(convolved)
             a_view, b_view = self._split_decay_beta(decay_beta)
             recurrence = torch.empty(
                 (self.tokens, self.local_heads, self.v_head_dim), dtype=torch.bfloat16, device=source.device
             )
-            assert self._recurrent_scratch_layout is not None
-            s_shape, s_stride, s_dtype = self._recurrent_scratch_layout
-            rec_scratch = torch.empty_strided(s_shape, s_stride, dtype=s_dtype, device=source.device)
-            if self.mode == "prefill":
-                gdp_prefill_out(
-                    rec_scratch,
-                    q_view,
-                    k_view,
-                    v_view,
-                    a_view,
-                    b_view,
-                    self.weights.A_log,
-                    self.weights.dt_bias,
-                    self.state.recurrent_state,
-                    meta.query_start_loc,
-                    meta.initial_state_indices,
-                    meta.final_state_indices,
-                    meta.checkpoint_state_indices if self.checkpoint_export else None,
-                    meta.checkpoint_offsets if self.checkpoint_export else None,
-                    meta.num_seqs,
-                    meta.num_tokens,
-                    recurrence,
-                    self.recurrent_plan.handle,
-                    self.scale,
-                    self.l2_eps,
-                    self.decay_lower_bound,
-                    None,
-                    None,
-                )
-            elif self.mode == "decode":
-                gdp_decode_out(
-                    rec_scratch,
-                    q_view,
-                    k_view,
-                    v_view,
-                    a_view,
-                    b_view,
-                    self.weights.A_log,
-                    self.weights.dt_bias,
-                    self.state.recurrent_state,
-                    meta.query_start_loc,
-                    meta.initial_state_indices,
-                    meta.final_state_indices,
-                    meta.num_seqs,
-                    meta.num_tokens,
-                    recurrence,
-                    self.recurrent_plan.handle,
-                    self.scale,
-                    self.l2_eps,
-                    self.decay_lower_bound,
+            if self._ip652_fuse_conv_gdp:
+                from b12x.sequence.gdp_prefill._fused_conv import fused_short_conv_gdp_prefill
+                fused_short_conv_gdp_prefill(
+                    qkv_gate=qkv_gate,
+                    conv_w_t=self._ip652_conv_w_t,
+                    conv_state=self.state.conv_state,
+                    state_slot_ids=meta.state_slot_ids,
+                    state_is_fresh=meta.state_is_fresh,
+                    a=a_view,
+                    b=b_view,
+                    A_log=self.weights.A_log,
+                    dt_bias=self.weights.dt_bias,
+                    recurrent_state=self.state.recurrent_state,
+                    cu_seqlens=meta.query_start_loc,
+                    initial_state_indices=meta.initial_state_indices,
+                    final_state_indices=meta.final_state_indices,
+                    num_seqs=meta.num_seqs,
+                    output=recurrence,
+                    heads=self.local_heads,
+                    num_householder=self.num_householder,
+                    scale=self.scale,
+                    eps=self.l2_eps,
+                    decay_lower_bound=self.decay_lower_bound,
                 )
             else:
-                if rec is None:
-                    raise ValueError("PreparedGDP mode='verify' requires GDPRecords")
-                gdp_verify_out(
-                    rec_scratch,
-                    q_view,
-                    k_view,
-                    v_view,
-                    a_view,
-                    b_view,
-                    self.weights.A_log,
-                    self.weights.dt_bias,
-                    self.state.recurrent_state,
+                convolved = torch.empty((self.tokens, self.conv_dim), dtype=torch.bfloat16, device=source.device)
+                gathered, request_ids = (
+                    torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
+                    for shape, stride, dtype in self._conv_scratch_layouts
+                )
+                short_conv_out(
+                    projected_qkv,
+                    self.weights.conv1d,
                     meta.query_start_loc,
-                    meta.initial_state_indices,
+                    meta.state_slot_ids,
+                    meta.state_is_fresh,
+                    meta.num_accepted_tokens,
+                    meta.state_is_fresh,
                     meta.num_seqs,
                     meta.num_tokens,
-                    recurrence,
-                    rec.delta_cache,
-                    rec.k_cache,
-                    rec.decay_cache,
-                    self.recurrent_plan.handle,
-                    self.scale,
-                    self.l2_eps,
-                    self.decay_lower_bound,
+                    self.state.conv_state,
+                    convolved,
+                    gathered,
+                    request_ids,
+                    None,
+                    self.conv_plan.handle,
                 )
+                q_view, k_view, v_view = self._split_qkv(convolved)
+                assert self._recurrent_scratch_layout is not None
+                s_shape, s_stride, s_dtype = self._recurrent_scratch_layout
+                rec_scratch = torch.empty_strided(s_shape, s_stride, dtype=s_dtype, device=source.device)
+                if self.mode == "prefill":
+                    gdp_prefill_out(
+                        rec_scratch,
+                        q_view,
+                        k_view,
+                        v_view,
+                        a_view,
+                        b_view,
+                        self.weights.A_log,
+                        self.weights.dt_bias,
+                        self.state.recurrent_state,
+                        meta.query_start_loc,
+                        meta.initial_state_indices,
+                        meta.final_state_indices,
+                        meta.checkpoint_state_indices if self.checkpoint_export else None,
+                        meta.checkpoint_offsets if self.checkpoint_export else None,
+                        meta.num_seqs,
+                        meta.num_tokens,
+                        recurrence,
+                        self.recurrent_plan.handle,
+                        self.scale,
+                        self.l2_eps,
+                        self.decay_lower_bound,
+                        None,
+                        None,
+                    )
+                elif self.mode == "decode":
+                    gdp_decode_out(
+                        rec_scratch,
+                        q_view,
+                        k_view,
+                        v_view,
+                        a_view,
+                        b_view,
+                        self.weights.A_log,
+                        self.weights.dt_bias,
+                        self.state.recurrent_state,
+                        meta.query_start_loc,
+                        meta.initial_state_indices,
+                        meta.final_state_indices,
+                        meta.num_seqs,
+                        meta.num_tokens,
+                        recurrence,
+                        self.recurrent_plan.handle,
+                        self.scale,
+                        self.l2_eps,
+                        self.decay_lower_bound,
+                    )
+                else:
+                    if rec is None:
+                        raise ValueError("PreparedGDP mode='verify' requires GDPRecords")
+                    gdp_verify_out(
+                        rec_scratch,
+                        q_view,
+                        k_view,
+                        v_view,
+                        a_view,
+                        b_view,
+                        self.weights.A_log,
+                        self.weights.dt_bias,
+                        self.state.recurrent_state,
+                        meta.query_start_loc,
+                        meta.initial_state_indices,
+                        meta.num_seqs,
+                        meta.num_tokens,
+                        recurrence,
+                        rec.delta_cache,
+                        rec.k_cache,
+                        rec.decay_cache,
+                        self.recurrent_plan.handle,
+                        self.scale,
+                        self.l2_eps,
+                        self.decay_lower_bound,
+                    )
             if self.output_norm.encoded:
                 assert isinstance(self.proj_out, QuantizedProjection)
                 gated_bases = mxfp8_dense_bases(self.proj_out.encoded_layout, recurrence.device)
@@ -1027,22 +1096,49 @@ class PreparedGDP:
         if self.conv_binding is None or self.recurrent_binding is None:
             raise RuntimeError("PreparedGDP requires completed session finalization before execution")
         self.proj_qkv_gate(source, **qkv_kwargs)
-        self.proj_decay_beta(source)
-        short_conv.run(self.conv_binding)
-        if self.mode == "prefill":
-            gdp_prefill.run(
-                self.recurrent_binding,
+        if not self._ip652_fused_db:
+            self.proj_decay_beta(source)
+        if self._ip652_fuse_conv_gdp:
+            from b12x.sequence.gdp_prefill._fused_conv import fused_short_conv_gdp_prefill
+            _a_v, _b_v = self._split_decay_beta(self.scratch.decay_beta)
+            fused_short_conv_gdp_prefill(
+                qkv_gate=self.scratch.projected_qkv_gate,
+                conv_w_t=self._ip652_conv_w_t,
+                conv_state=self.state.conv_state,
+                state_slot_ids=self.metadata.state_slot_ids,
+                state_is_fresh=self.metadata.state_is_fresh,
+                a=_a_v,
+                b=_b_v,
+                A_log=self.weights.A_log,
+                dt_bias=self.weights.dt_bias,
+                recurrent_state=self.state.recurrent_state,
+                cu_seqlens=self.metadata.query_start_loc,
+                initial_state_indices=self.metadata.initial_state_indices,
+                final_state_indices=self.metadata.final_state_indices,
+                num_seqs=self.metadata.num_seqs,
+                output=self.scratch.recurrence,
+                heads=self.local_heads,
+                num_householder=self.num_householder,
                 scale=self.scale,
                 eps=self.l2_eps,
                 decay_lower_bound=self.decay_lower_bound,
             )
         else:
-            gdp_decode.run(
-                self.recurrent_binding,
-                scale=self.scale,
-                eps=self.l2_eps,
-                decay_lower_bound=self.decay_lower_bound,
-            )
+            short_conv.run(self.conv_binding)
+            if self.mode == "prefill":
+                gdp_prefill.run(
+                    self.recurrent_binding,
+                    scale=self.scale,
+                    eps=self.l2_eps,
+                    decay_lower_bound=self.decay_lower_bound,
+                )
+            else:
+                gdp_decode.run(
+                    self.recurrent_binding,
+                    scale=self.scale,
+                    eps=self.l2_eps,
+                    decay_lower_bound=self.decay_lower_bound,
+                )
         self.output_norm()
         proj_in = (
             self.scratch.recurrence.view(self.tokens, self.output_dim)

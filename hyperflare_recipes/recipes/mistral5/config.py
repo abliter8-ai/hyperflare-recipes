@@ -574,15 +574,47 @@ class Mistral5Config:
     mtp: MTPConfig | None
     blocks: tuple[FusedBlockSpec, ...]
     pack_mxfp4_routed_experts: bool = False
+    is_hf_layout: bool = False
+    is_exl3: bool = False
 
     @classmethod
     def load(cls, snapshot: str | Path) -> Mistral5Config:
         path = Path(snapshot)
-        params_path = path / "params.json" if path.is_dir() else path
-        return cls.from_dict(json.loads(params_path.read_text(encoding="utf-8")))
+        is_native_exl3 = False
+        if path.is_dir():
+            params_path = path / "params.json"
+            config_path = path / "config.json"
+            if params_path.is_file():
+                if config_path.is_file():
+                    from .exl3 import is_exl3_quantization
+
+                    cfg_raw = json.loads(config_path.read_text(encoding="utf-8"))
+                    is_native_exl3 = is_exl3_quantization(cfg_raw.get("quantization_config"))
+            else:
+                params_path = config_path
+        else:
+            params_path = path
+        raw = json.loads(params_path.read_text(encoding="utf-8"))
+        if is_native_exl3:
+            raw = dict(raw)
+            raw["_is_exl3"] = True
+            idx_path = path / "model.safetensors.index.json"
+            if idx_path.is_file():
+                wm = json.loads(idx_path.read_text(encoding="utf-8")).get("weight_map", {})
+                if not any(k.startswith(("vision_encoder.", "vision_language_adapter.", "mm_projector.")) for k in wm):
+                    raw["vision_encoder"] = None
+        return cls.from_dict(raw)
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> Mistral5Config:
+        from .exl3 import is_exl3_quantization, is_hf_nemochonk_config, mistral5_config_dict_from_hf
+
+        is_hf_layout = bool(raw.get("_is_hf_layout", False))
+        is_exl3 = bool(raw.get("_is_exl3", False))
+        if is_hf_nemochonk_config(raw):
+            is_hf_layout = True
+            is_exl3 = is_exl3_quantization(raw.get("quantization_config"))
+            raw = mistral5_config_dict_from_hf(raw)
         pattern = raw.get("hybrid_layer_pattern")
         if not isinstance(pattern, str) or not pattern:
             raise ValueError("Mistral 5 params.json requires a nonempty hybrid_layer_pattern")
@@ -651,6 +683,8 @@ class Mistral5Config:
             mtp=mtp,
             blocks=blocks,
             pack_mxfp4_routed_experts=pack_mxfp4_routed_experts,
+            is_hf_layout=is_hf_layout,
+            is_exl3=is_exl3,
         )
         if cfg.n_kv_heads != 1:
             raise ValueError(f"Mistral 5 sparse MQA requires n_kv_heads=1, got {cfg.n_kv_heads}")

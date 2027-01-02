@@ -133,8 +133,13 @@ class Query:
 
 
 def _direct_tactics(query):
+    import os
     tactics = tuple((1, warps, False) for warps in (4, 2, 1))
-    return tactics + ((1, 2, True),) if query.supports_fp8_direct else tactics
+    if query.supports_fp8_direct:
+        if os.environ.get('IP652_FORCE_SEL_FP8') == '1':
+            return ((1, 2, True),) + tactics
+        return tactics + ((1, 2, True),)
+    return tactics
 
 
 def _tactics(query):

@@ -151,6 +151,44 @@ def _fp8_kv_write_plan(
     )
 
 
+
+from triton.language.extra.cuda import libdevice as _ip652_libdevice
+
+@triton.jit
+def _ip652_ln_mxfp8_kernel(
+    x_ptr, w_ptr, b_ptr, q_ptr, sm_ptr,
+    xr: tl.constexpr, eps: tl.constexpr,
+    H: tl.constexpr, BLOCK: tl.constexpr, K_TILES: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK)
+    mask = cols < H
+    xv = tl.load(x_ptr + row * xr + cols, mask=mask, other=0.0).to(tl.float32)
+    mean = tl.sum(xv, axis=0) / H
+    xc = tl.where(mask, xv - mean, 0.0)
+    var = tl.sum(xc * xc, axis=0) / H
+    rstd = _ip652_libdevice.rsqrt(var + eps)
+    wv = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    bv = tl.load(b_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    y = (xc * rstd * wv + bv).to(tl.bfloat16).to(tl.float32)
+    ng: tl.constexpr = BLOCK // 32
+    ys = tl.reshape(y, (ng, 32))
+    gmask = tl.arange(0, ng) < (H // 32)
+    amax = tl.max(tl.abs(ys), axis=1)
+    smax = _ip652_libdevice.div_rn(amax, 448.0)
+    bits = smax.to(tl.int32, bitcast=True)
+    exp = (bits >> 23) & 0xFF
+    mant = bits & 0x7FFFFF
+    rup = (mant != 0) & ((exp != 0) | (mant > 0x400000))
+    e8m0 = tl.where(amax == 0.0, 127, tl.minimum(exp + rup.to(tl.int32), 254))
+    ib = tl.where(e8m0 == 254, 0x00400000, (254 - e8m0) << 23)
+    inv_s = tl.where(amax == 0.0, 0.0, ib.to(tl.float32, bitcast=True))
+    qv = tl.maximum(tl.minimum(ys * inv_s[:, None], 448.0), -448.0).to(tl.float8e4nv, fp_downcast_rounding="rtne")
+    tl.store(q_ptr + row * H + cols, tl.reshape(qv, (BLOCK,)), mask=mask)
+    grps = tl.arange(0, ng)
+    sf_offs = (row // 128) * (K_TILES * 512) + (grps // 4) * 512 + (row % 32) * 16 + ((row % 128) // 32) * 4 + (grps % 4)
+    tl.store(sm_ptr + sf_offs, e8m0.to(tl.uint8), mask=gmask)
+
 @triton.jit
 def _layer_norm_kernel(
     x_ptr,
@@ -504,6 +542,19 @@ class PreparedDSAIndexer:
                 name=f"{name}.wq_b",
             )
         else:
+            import os as _os_dln
+            from b12x.gemm.blockscaled import MXFP8LinearWeight as _MXW
+            from .wide_residual import allocate_mxfp8_activation as _alloc_mx
+            self._ip652_fused_dsa_ln = (
+                _os_dln.environ.get("IP652_FUSED_DSA_LN") == "1"
+                and mode == "prefill"
+                and isinstance(weights.wq_b, _MXW)
+                and self.hidden % 128 == 0
+                and self.tokens % 128 == 0
+                and self.tokens >= 1024
+                and source.is_cuda
+            )
+            self._ip652_q_mx = _alloc_mx(self.tokens, self.hidden, self.device) if self._ip652_fused_dsa_ln else None
             self.proj_q = QuantizedProjection(
                 scratch.q_normed,
                 weights.wq_b,
@@ -511,6 +562,7 @@ class PreparedDSAIndexer:
                 session=session,
                 name=f"{name}.wq_b",
                 workspace=workspace,
+                encoded=self._ip652_q_mx.as_mxfp8_rows() if self._ip652_q_mx is not None else None,
                 activation_mode=activation_mode,
             )
         self.proj_kw = UnquantizedProjection(
@@ -532,17 +584,45 @@ class PreparedDSAIndexer:
             BLOCK=self._ln_block,
             num_warps=4 if self._ln_block <= 4096 else 8,
         )
-        self._ln_compiled = prepare_triton(
-            _layer_norm_kernel,
-            (
-                source,
-                weights.q_input_norm_weight,
-                weights.q_input_norm_bias,
-                scratch.q_normed,
-            ),
-            self._ln_grid,
-            **self._ln_options,
-        ).compiled
+        if not hasattr(self, "_ip652_fused_dsa_ln"):
+            self._ip652_fused_dsa_ln = False
+            self._ip652_q_mx = None
+        if self._ip652_fused_dsa_ln:
+            assert self._ip652_q_mx is not None
+            self._ln_mx_options = dict(
+                xr=int(source.stride(0)),
+                eps=self.norm_eps,
+                H=self.hidden,
+                BLOCK=self._ln_block,
+                K_TILES=self.hidden // 128,
+                num_warps=16,
+            )
+            self._ln_mx_compiled = prepare_triton(
+                _ip652_ln_mxfp8_kernel,
+                (
+                    source,
+                    weights.q_input_norm_weight,
+                    weights.q_input_norm_bias,
+                    self._ip652_q_mx.values,
+                    self._ip652_q_mx.scale_mma.view(torch.uint8),
+                ),
+                self._ln_grid,
+                **self._ln_mx_options,
+            ).compiled
+            self._ln_compiled = None
+        else:
+            self._ln_mx_compiled = None
+            self._ln_compiled = prepare_triton(
+                _layer_norm_kernel,
+                (
+                    source,
+                    weights.q_input_norm_weight,
+                    weights.q_input_norm_bias,
+                    scratch.q_normed,
+                ),
+                self._ln_grid,
+                **self._ln_options,
+            ).compiled
 
         self._qw_grid = (self.tokens, self.n_heads, 1)
         self._qw_options = dict(
@@ -686,6 +766,24 @@ class PreparedDSAIndexer:
                 gate=gate_tensor,
             )
 
+        # ip652-dsa-hist-v1
+        import os as _os_dh
+        self._ip652_dsa_hist = (
+            _os_dh.environ.get("IP652_DSA_HIST", "0").strip() == "1"
+            and mode == "prefill"
+            and context is None
+            and metadata.shared_page_table
+            and self.n_heads == 4
+            and self.head_dim == 128
+            and int(dsa.topk) == 2048
+            and PAGE_TOKENS == 64
+            and self.tokens >= 4096
+            and int(metadata.token_page_table.shape[1]) * 64 <= 32768
+        )
+        if self._ip652_dsa_hist:
+            from ._ip652_dsa_hist import _get_ext, _get_tie_buf
+            _get_ext()
+            _get_tie_buf(self.device)
         self._functional_mode = False
 
     def functional(self, *, session: PreparationSession) -> PreparedDSAIndexer:
@@ -835,19 +933,36 @@ class PreparedDSAIndexer:
         """Run bound local DSA indexer scoring and top-k without cross-rank DCP exchange."""
         meta = self.metadata if metadata is None else metadata
         assert self.scratch is not None
-        launch_triton(
-            _layer_norm_kernel,
-            self._ln_compiled,
-            (
-                source,
-                self.weights.q_input_norm_weight,
-                self.weights.q_input_norm_bias,
-                self.scratch.q_normed,
-            ),
-            self._ln_grid,
-            **self._ln_options,
-        )
-        self.proj_q(self.scratch.q_normed)
+        if self._ip652_fused_dsa_ln:
+            assert self._ip652_q_mx is not None
+            launch_triton(
+                _ip652_ln_mxfp8_kernel,
+                self._ln_mx_compiled,
+                (
+                    source,
+                    self.weights.q_input_norm_weight,
+                    self.weights.q_input_norm_bias,
+                    self._ip652_q_mx.values,
+                    self._ip652_q_mx.scale_mma.view(torch.uint8),
+                ),
+                self._ln_grid,
+                **self._ln_mx_options,
+            )
+            self.proj_q(self.scratch.q_normed, encoded_bases=self._ip652_q_mx.bases, prequantized=True)
+        else:
+            launch_triton(
+                _layer_norm_kernel,
+                self._ln_compiled,
+                (
+                    source,
+                    self.weights.q_input_norm_weight,
+                    self.weights.q_input_norm_bias,
+                    self.scratch.q_normed,
+                ),
+                self._ln_grid,
+                **self._ln_options,
+            )
+            self.proj_q(self.scratch.q_normed)
         self.proj_kw(source)
         total_slots = int(self.index_k_cache.shape[0] * PAGE_TOKENS)
         launch_triton(
@@ -876,7 +991,20 @@ class PreparedDSAIndexer:
             self._qw_grid,
             **self._qw_options,
         )
-        self.selection()
+        if self._ip652_dsa_hist and meta.shared_page_table:
+            from ._ip652_dsa_hist import launch_ip652_dsa_hist
+            launch_ip652_dsa_hist(
+                q_fp8=self.scratch.q_fp8,
+                query_weights=self.scratch.query_weights,
+                index_k_cache=self.index_k_cache,
+                token_page_table=meta.token_page_table,
+                cache_lengths=meta.cache_lengths,
+                active_width=meta.active_width,
+                out_indices=self.scratch.selected_positions,
+                topk=int(self.dsa.topk),
+            )
+        else:
+            self.selection()
 
 
 @dataclass(frozen=True)
@@ -1159,6 +1287,38 @@ class PreparedSparseMQA:
         self.dcp_slices: tuple[tuple[int, int, int, PreparedAllGather, PreparedSelectedAttention, PreparedLseReduceScatter], ...] = ()
         self._dcp_pipeline_tasks: tuple[tuple[side_streams.Task, side_streams.Task], ...] = ()
         self._dcp_pipelined = False
+        import os as _os
+        self._use_union_smqa_mx = _os.environ.get("IP652_UNION_SMQA_MX") == "1"
+        self._use_union_smqa = (
+            (_os.environ.get("IP652_UNION_SMQA") == "1" or self._use_union_smqa_mx)
+            and mode == "prefill"
+            and context is None
+            and metadata.shared_page_table
+            and self.local_q_heads == 16
+            and self.head_dim == 256
+            and self.tokens >= 1024
+            and cache.key_cache.dtype is torch.float8_e4m3fn
+            and cache.key_scales is not None
+            and cache.value_scales is not None
+            and int(cache.key_cache.shape[1]) == 64
+            and int(cache.key_cache.shape[2]) == 1
+        )
+        self._ip652_o_mx = None
+        if self._use_union_smqa:
+            from . import _ip652_union_smqa
+            from b12x.gemm.blockscaled import MXFP8LinearWeight as _MXWO
+            self._use_union_smqa_mx = (
+                self._use_union_smqa_mx
+                and self.tokens % 128 == 0
+                and self.q_size == 4096
+                and isinstance(weights.wo, _MXWO)
+            )
+            if self._use_union_smqa_mx:
+                from .wide_residual import allocate_mxfp8_activation as _alloc_omx
+                self._ip652_o_mx = _alloc_omx(self.tokens, self.q_size, self.device)
+                _ip652_union_smqa.get_ext_mx()
+            else:
+                _ip652_union_smqa.get_ext()
         if context is None:
             self.attention = PreparedSelectedAttention(
                 scratch.query,
@@ -1298,6 +1458,7 @@ class PreparedSparseMQA:
                 session=session,
                 name=f"{name}.wo",
                 workspace=workspace,
+                encoded=self._ip652_o_mx.as_mxfp8_rows() if self._ip652_o_mx is not None else None,
                 activation_mode=activation_mode,
             )
 
@@ -1326,7 +1487,8 @@ class PreparedSparseMQA:
                 qkv_in, slots_in = inputs
                 _, query_out = outputs
                 self._write_kv(qkv_in, slots_in)
-                query_out.copy_(qkv_in[:, : self.q_size].view(self.tokens, self.local_q_heads, self.head_dim))
+                if not self._use_union_smqa:
+                    query_out.copy_(qkv_in[:, : self.q_size].view(self.tokens, self.local_q_heads, self.head_dim))
 
             self._kv_task = side_streams.register(_run_kv_and_query, MQA_KV_STREAM_PURPOSE, self.device)
 
@@ -1580,19 +1742,54 @@ class PreparedSparseMQA:
             else:
                 self._write_kv(qkv, meta.slots)
                 selected = self.indexer(source, metadata=meta)
-                if self.context is None:
+                if self.context is None and not self._use_union_smqa:
                     self.scratch.query.copy_(q_strided)
         else:
             self._write_kv(qkv, meta.slots)
             selected = selected_positions
             if selected is not self._decl_selected:
                 self._decl_selected.copy_(selected)
-            if self.context is None:
+            if self.context is None and not self._use_union_smqa:
                 self.scratch.query.copy_(q_strided)
         self.last_selected_positions = selected
         if self.context is None:
-            assert self.attention is not None
-            self.attention()
+            if self._use_union_smqa_mx:
+                from . import _ip652_union_smqa
+                assert self._ip652_o_mx is not None
+                _ip652_union_smqa.launch_mx(
+                    qkv[:, : self.q_size],
+                    self.cache.key_cache,
+                    self.cache.value_cache,
+                    self.cache.key_scales,
+                    self.cache.value_scales,
+                    meta.page_table,
+                    meta.request_ids,
+                    selected,
+                    meta.positions,
+                    None,
+                    self._ip652_o_mx.values,
+                    self._ip652_o_mx.scale_mma,
+                    self.head_dim ** -0.5,
+                )
+            elif self._use_union_smqa:
+                from . import _ip652_union_smqa
+                _ip652_union_smqa.launch(
+                    qkv[:, : self.q_size],
+                    self.cache.key_cache,
+                    self.cache.value_cache,
+                    self.cache.key_scales,
+                    self.cache.value_scales,
+                    meta.page_table,
+                    meta.request_ids,
+                    selected,
+                    meta.positions,
+                    None,
+                    self.scratch.attn_out,
+                    self.head_dim ** -0.5,
+                )
+            else:
+                assert self.attention is not None
+                self.attention()
         else:
             assert (
                 self.scratch.query_slice is not None
@@ -1606,7 +1803,11 @@ class PreparedSparseMQA:
                 gather_q(q_loc.view(count, -1))
                 attn()
                 combine(self.scratch.partial_attn_out[slot, :count], self.scratch.partial_lse[slot, :count])
-        local = self.proj_out(self.scratch.attn_out.view(self.tokens, self.q_size))
+        if self._use_union_smqa_mx:
+            assert self._ip652_o_mx is not None
+            local = self.proj_out(self.scratch.attn_out.view(self.tokens, self.q_size), encoded_bases=self._ip652_o_mx.bases, prequantized=True)
+        else:
+            local = self.proj_out(self.scratch.attn_out.view(self.tokens, self.q_size))
         return local if self.all_reduce is None else self.all_reduce(local)
 
 

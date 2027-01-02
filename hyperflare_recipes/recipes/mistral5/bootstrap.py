@@ -390,6 +390,18 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.gdp_quantization.gdp_quantization
 
     @property
+    def dual_nvfp4_decode(self) -> bool:
+        return bool(self.parameters.dual_nvfp4_decode)
+
+    @property
+    def target_head_quantization(self) -> str | None:
+        return self.parameters.target_head_quantization
+
+    @property
+    def draft_vocab_file(self) -> str | None:
+        return self.parameters.draft_vocab_file
+
+    @property
     def steering_sidecar(self) -> str | None:
         return self.parameters.steering_sidecar
 
@@ -404,7 +416,6 @@ class PreparationConfig(BasePreparationConfig):
             self.parameters.speculation is not None
             and self.parameters.speculation.adaptive
             and self.parameters.speculation.draft_tokens == 3
-            and self.tiered_moe_offload.enabled
             and 3 not in base
         ):
             return tuple(sorted((*base, 3)))
@@ -1260,7 +1271,8 @@ class _SpeculativeContext:
             else None
         )
         assert weights.mtp is not None
-        draft_lm_head = weights.lm_head if weights.mtp.draft_head is None else weights.mtp.draft_head
+        _base_lm = weights.lm_head.w_bf16 if hasattr(weights.lm_head, "w_bf16") else weights.lm_head
+        draft_lm_head = _base_lm if weights.mtp.draft_head is None else weights.mtp.draft_head
         self.mtp = PreparedMistral5MTP(
             weights.config,
             weights.mtp,
@@ -1409,6 +1421,16 @@ class _PreparedSpeculativeRound:
             coordinator=ctx.coordinator,
             context=ctx.context,
         )
+        from .rabitq_head import RabitqProjection
+        _lm_proj = getattr(getattr(self.verify_decoder, "lm_head", None), "projection", None)
+        self._rq_proj = _lm_proj if isinstance(_lm_proj, RabitqProjection) else None
+        if self._rq_proj is not None:
+            self._rq_proj.bind_policy_buffers(
+                batch=batch,
+                width=width,
+                rank_offset=ctx.weights.shard.rank * self.local_vocab,
+                device=device,
+            )
         self.conv_state = ctx.conv_state_for_batch(batch, width)
         self.validate_meta = Mistral5Metadata.allocate(batch, batch, blocks, device)
         self.validator = _Mistral5Batch(
@@ -1954,6 +1976,21 @@ class _PreparedSpeculativeRound:
             self.verify_metadata.gdp.initial_state_indices,
             self.verify_metadata.gdp.num_seqs,
         )
+        if self._rq_proj is not None:
+            _gd_rmi = None
+            if gd is not None and getattr(self.target_dist, "_grammar_wait", None) is not None:
+                self.target_dist._grammar_wait(drafts)
+                _gd_rmi = gd.row_mask_index
+            self._rq_proj.prepare_call(
+                parameters=ctx.requests.parameters,
+                top_k=ctx.requests.top_k,
+                grammar_enabled=ctx.requests.grammar_enabled,
+                row_slots=safe,
+                drafts=drafts if w > 1 else None,
+                logprob_requested=getattr(ctx.completion, "requested", None),
+                grammar_row_mask_index=_gd_rmi,
+                active_lanes=active,
+            )
         verify_logits, _ = self.verify_decoder()
         assert verify_logits is not None
         if self.vocabulary_parallel:
@@ -2119,8 +2156,54 @@ def _preparation_identities(
     if config.gdp_quantization is not None:
         tuning_payload["gdp_quantization"] = config.gdp_quantization
         forward_namespace["gdp_quantization"] = config.gdp_quantization
+    if config.dual_nvfp4_decode:
+        tuning_payload["dual_nvfp4_decode"] = True
+        forward_namespace["dual_nvfp4_decode"] = True
+    if config.target_head_quantization is not None:
+        tuning_payload["target_head_quantization"] = config.target_head_quantization
+        forward_namespace["target_head_quantization"] = config.target_head_quantization
+        if config.target_head_quantization == "rabitq":
+            from .rabitq_head import rabitq_env_config
+            rq_cfg = rabitq_env_config()
+            rq_id = {k: rq_cfg[k] for k in ("p", "r", "z", "max_rows", "max_t", "basis_sha", "so_sha", "ovf_mode", "default_margin", "surv1_cap", "surv2_cap", "audit_disable_fallback", "imma_mode")}
+            if rq_cfg.get("sub_imma", 0):
+                rq_id["sub_imma"] = rq_cfg["sub_imma"]
+            tuning_payload["rabitq_cfg"] = rq_id
+            forward_namespace["rabitq_cfg"] = rq_id
+    if config.draft_vocab_file is not None:
+        from .rabitq_head import file_sha256_prefix
+        dv_sha = file_sha256_prefix(config.draft_vocab_file)
+        tuning_payload["draft_vocab_sha"] = dv_sha
+        forward_namespace["draft_vocab_sha"] = dv_sha
+    import os as _os
+    for _env_k, _id_k in (
+        ("HF_IP652_TARGET_LM_HEAD_BF16", "target_lm_head_override"),
+        ("HF_IP652_DRAFT_LM_HEAD_BF16", "draft_lm_head_override"),
+    ):
+        _spec = _os.environ.get(_env_k, "").strip()
+        if _spec:
+            _p = _spec.rsplit(":", 1)[0] if ":" in _spec else _spec
+            _st = Path(_p).stat()
+            _h = hashlib.sha256()
+            with open(_p, "rb") as _fh:
+                while (_blk := _fh.read(16 << 20)):
+                    _h.update(_blk)
+            _tag = {"spec": _spec, "size": _st.st_size, "mtime_ns": _st.st_mtime_ns, "payload_sha256": _h.hexdigest()}
+            tuning_payload[_id_k] = _tag
+            forward_namespace[_id_k] = _tag
+    if _os.environ.get("HF_IP652_DROP_STAGE_LM_HEAD", "0").strip() == "1":
+        tuning_payload["drop_stage_lm_head"] = True
+        forward_namespace["drop_stage_lm_head"] = True
+    from .prefill_mxfp4_bank import mxfp4_prefill_identity_tag as _mxfp4_id_tag
+    _mxfp4_tag = _mxfp4_id_tag(world_size=len(config.devices), rank=0)
+    if _mxfp4_tag is not None:
+        tuning_payload["mxfp4_prefill_bank"] = _mxfp4_tag
+        forward_namespace["mxfp4_prefill_bank"] = _mxfp4_tag
     if steering_sidecar_sha256 is not None:
         forward_namespace["steering_sidecar_sha256"] = steering_sidecar_sha256
+    host_mapped_mode = getattr(config.parameters, "host_mapped_weights", "auto")
+    if host_mapped_mode != "auto":
+        forward_namespace["host_mapped_weights"] = host_mapped_mode
     if tiered_identity:
         forward_namespace.update(tiered_identity)
     tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
@@ -2212,13 +2295,23 @@ def prepare_rank(
         )
         cleanup.tiered = tiered
 
+        host_mapped_mode = getattr(config.parameters, "host_mapped_weights", "auto")
+        use_host_mapped_weights = (
+            host_mapped_mode == "on"
+            or (
+                host_mapped_mode == "auto"
+                and (tiered.enabled or model_cfg.is_exl3)
+                and is_low_vram_discrete
+            )
+        )
         host_weight_allocator = (
             core_storage.host_allocate
-            if (tiered.enabled and core_storage is not None and is_low_vram_discrete)
+            if (core_storage is not None and use_host_mapped_weights)
             else None
         )
 
-        with phase(progress, "Load model weights"), transient_storage_context(core_storage):
+        outer_transient = None if model_cfg.is_exl3 else core_storage
+        with phase(progress, "Load model weights"), transient_storage_context(outer_transient):
             weights = Mistral5Weights.load(
                 manifest,
                 device,
@@ -2226,17 +2319,24 @@ def prepare_rank(
                 include_mtp=config.mtp,
                 prepare_b12x_moe=True,
                 draft_head_quantization=config.draft_head_quantization,
+                target_head_quantization=config.target_head_quantization,
+                draft_vocab_file=config.draft_vocab_file,
                 gdp_quantization=config.gdp_quantization,
                 steering_sidecar=config.steering_sidecar,
                 tiered_packer=tiered.packer,
                 host_allocator=host_weight_allocator,
                 progress=progress,
             )
-            if config.language_model_only:
+            decode_weights = (
+                _nvfp4_decode_weights(weights)
+                if config.dual_nvfp4_decode
+                else weights
+            )
+            if config.language_model_only or not any(name.startswith(VISION_WEIGHT_PREFIXES) for name in manifest.tensors):
                 vision_weights = None
             else:
                 vision_spec = PixtralVisionSpec.from_config(model_cfg)
-                with DirectWeightLoader(
+                with transient_storage_context(core_storage), DirectWeightLoader(
                     manifest,
                     device,
                     prefixes=VISION_WEIGHT_PREFIXES,
@@ -2268,6 +2368,7 @@ def prepare_rank(
             vision_weights=vision_weights,
             tiered=tiered,
             cleanup=cleanup,
+            decode_weights=decode_weights,
         )
     except BaseException:
         cleanup.close()
@@ -2307,6 +2408,53 @@ class _RankCleanup:
             self.tiered.close()
 
 
+def _nvfp4_decode_weights(weights: Mistral5Weights) -> Mistral5Weights:
+    """Copy block-level MXFP8 projections to NVFP4 for decode/verify only.
+
+    Prefill decoders keep the original MXFP8 weights and scratch sizing.
+    """
+    import dataclasses
+    from b12x.gemm.blockscaled import MXFP8LinearWeight
+    from hyperflare_recipes.components.vocabulary import nvfp4_draft_projection
+    from .mlp import UngatedMLPWeights
+    from .weights import GDPWeights, LatentMoEWeights, SparseMQAWeights
+
+    converted = {}
+
+    def conv(weight):
+        if not isinstance(weight, MXFP8LinearWeight):
+            return weight
+        key = id(weight)
+        if key not in converted:
+            converted[key] = nvfp4_draft_projection(weight, rows_per_chunk=1024)
+        return converted[key]
+
+    def conv_mlp(mlp):
+        if not isinstance(mlp, UngatedMLPWeights):
+            return mlp
+        return dataclasses.replace(mlp, w1=conv(mlp.w1), w2=conv(mlp.w2))
+
+    blocks = []
+    for block in weights.blocks:
+        mixer = block.mixer
+        if isinstance(mixer, GDPWeights):
+            mixer = dataclasses.replace(mixer, wqkv_gate=conv(mixer.wqkv_gate), wo=conv(mixer.wo))
+        elif isinstance(mixer, SparseMQAWeights):
+            indexer = mixer.indexer
+            if indexer is not None:
+                indexer = dataclasses.replace(indexer, wq_b=conv(indexer.wq_b))
+            mixer = dataclasses.replace(
+                mixer, qkv_proj=conv(mixer.qkv_proj), wo=conv(mixer.wo), indexer=indexer
+            )
+        ffn = block.ffn
+        if isinstance(ffn, UngatedMLPWeights):
+            ffn = conv_mlp(ffn)
+        elif isinstance(ffn, LatentMoEWeights):
+            ffn = dataclasses.replace(ffn, shared_experts=conv_mlp(ffn.shared_experts))
+        blocks.append(dataclasses.replace(block, mixer=mixer, ffn=ffn))
+    return dataclasses.replace(weights, blocks=tuple(blocks))
+
+
 def _prepare_rank_body(
     snapshot: Path,
     config: PreparationConfig,
@@ -2324,7 +2472,10 @@ def _prepare_rank_body(
     vision_weights,
     tiered: TieredMoeAttachment,
     cleanup: _RankCleanup,
+    decode_weights: Mistral5Weights | None = None,
 ) -> PreparedModel:
+    if decode_weights is None:
+        decode_weights = weights
     with phase(progress, "Allocate model state and collectives"):
         layout = continuation_layout(
             model_cfg,
@@ -2441,7 +2592,7 @@ def _prepare_rank_body(
 
         dcp_shards = None if context is None else context.shards
         tuning_identity, forward_namespace, identity = _preparation_identities(
-            json.loads((snapshot / "params.json").read_text(encoding="utf-8")),
+            json.loads(((snapshot / "params.json") if (snapshot / "params.json").is_file() else (snapshot / "config.json")).read_text(encoding="utf-8")),
             [s.header_sha256 for s in manifest.shards],
             config,
             shard.world_size,
@@ -2521,7 +2672,7 @@ def _prepare_rank_body(
         spec_ctx: _SpeculativeContext | None = None
         if config.mtp:
             spec_ctx = _SpeculativeContext(
-                weights,
+                decode_weights,
                 pool,
                 requests,
                 inputs,
@@ -2673,6 +2824,11 @@ def _prepare_rank_body(
         )
         zero_scratch_tensors.extend(_decoder_scratch_tensors(shared_prefill_scratch))
         prefill_indexer_supertile_k = 4096 if (tiered.enabled and _is_low_vram_discrete_gpu(device)) else 0
+        from .prefill_mxfp4_bank import attach_mxfp4_prefill_experts as _attach_mxfp4_pf
+        prefill_weights, _mxfp4_pf_meta = _attach_mxfp4_pf(
+            weights, model_cfg=model_cfg, device=device, world_size=shard.world_size, rank=shard.rank
+        )
+        _mxfp4_min_m = 0 if _mxfp4_pf_meta is None else int(_mxfp4_pf_meta["min_m"])
         for cap in reversed(config.prefill_capacities):
             prefill_runtime = _prefill_collective_runtime(cap, collective, prefill_collective)
             meta = Mistral5Metadata.allocate(
@@ -2685,8 +2841,11 @@ def _prepare_rank_body(
                 logit_rows=1,
                 steering=has_steering,
             )
+            _pf_w = prefill_weights if (_mxfp4_pf_meta is not None and cap >= _mxfp4_min_m) else weights
+            if _mxfp4_pf_meta is not None:
+                print(f"[ip652-mxfp4-bank] prefill cap={cap}: bank={'mxfp4_w4a8_mx' if _pf_w is prefill_weights else 'exl3'}", flush=True)
             decoder = PreparedMistral5Decoder(
-                weights,
+                _pf_w,
                 pool,
                 meta,
                 mode="prefill",
@@ -2758,7 +2917,7 @@ def _prepare_rank_body(
                         steering=has_steering,
                     )
                     decoder = PreparedMistral5Decoder(
-                        weights,
+                        decode_weights,
                         pool,
                         meta,
                         mode="decode",
@@ -2948,7 +3107,7 @@ def _prepare_rank_body(
     converted = convert_with_config(snapshot)
     frontend_settings = prepare_frontend_settings(
         snapshot,
-        language_model_only=config.language_model_only,
+        language_model_only=(config.language_model_only or vision_weights is None),
         converted=converted,
     )
     assets = runtime_assets(snapshot, tokenizer=converted[0])
@@ -2956,10 +3115,10 @@ def _prepare_rank_body(
         signatures,
         buffers,
         pool,
-        image_slots=config.image_concurrency,
+        image_slots=0 if (config.language_model_only or vision_weights is None) else config.image_concurrency,
         vocabulary=VOCABULARY,
         draft_lag=1 if config.mtp else None,
-        include_vision=not config.language_model_only,
+        include_vision=(not config.language_model_only and vision_weights is not None),
         page_tokens=config.page_tokens,
         replicated=context is None,
         steering=has_steering,

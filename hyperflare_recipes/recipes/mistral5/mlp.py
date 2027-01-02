@@ -339,6 +339,21 @@ class PreparedUngatedMLP:
                 **self._fused_options,
             ).compiled
             self._act_compiled = None
+            import os as _os_cr2
+            self._ip652_fuse_cr2 = (
+                _os_cr2.environ.get("IP652_FUSE_CR2_MX8", "0") == "1"
+                and source.is_cuda
+                and tokens >= 1024
+                and tokens % 128 == 0
+                and width % 256 == 0
+                and (getattr(self.w1, "encoded", None) is not None or getattr(self.w1, "encoded_layout", None) is not None)
+                and getattr(self.w1, "parts", None) is not None
+                and len(self.w1.parts) >= 2
+                and self.w1.parts[0].dtype == torch.float8_e4m3fn
+                and int(source.shape[1]) % 128 == 0
+            )
+            self._cr2_k = int(source.shape[1])
+            self._cr2_ws = None
         else:
             assert intermediate is not None
             self.w2 = make_projection(intermediate, w2_weight, output, ".w2")
@@ -379,6 +394,42 @@ class PreparedUngatedMLP:
         encoded_bases=None,
         output: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if (
+            self._fuse_w2_mxfp8
+            and getattr(self, "_ip652_fuse_cr2", False)
+            and self._functional_layout is None
+            and encoded_bases is not None
+        ):
+            from b12x._lib.dense_gemm.execution import dense_gemm as _dense_gemm
+
+            assert self.w2_mx is not None
+            mx = self.w2_mx
+            if self._cr2_ws is None:
+                self._cr2_ws = torch.empty(16 * 1024 * 1024, dtype=torch.uint8, device=source.device)
+            a_vals, _, a_smma = encoded_bases
+            w_vals, w_smma = self.w1.parts[0], self.w1.parts[1]
+            a_sfa = a_smma.permute(3, 4, 1, 5, 2, 0).view(torch.float8_e8m0fnu)
+            w_sfb = w_smma.permute(3, 4, 1, 5, 2, 0).view(torch.float8_e8m0fnu)
+            o_smma = mx.scale_mma.permute(3, 4, 1, 5, 2, 0).view(torch.float8_e8m0fnu)
+            _dense_gemm(
+                (a_vals.view(self._tokens, self._cr2_k, 1), a_sfa),
+                (w_vals.view(self._width, self._cr2_k, 1), w_sfb),
+                out=None,
+                ab_dtype="float8_e4m3fn",
+                sf_dtype="float8_e8m0fnu",
+                c_dtype="bfloat16",
+                sf_vec_size=32,
+                mma_tiler_mn=(128, 256),
+                _split_k_workspace=self._cr2_ws,
+                load_path="tma",
+                swap_ab=False,
+                _tile_k_override=64,
+                _preserve_raster_override=True,
+                _quantized_c=(mx.values, None, o_smma),
+                clamped_relu2_scale=self.clamp_scale,
+            )
+            w2_kwargs = {"encoded_bases": mx.bases, "prequantized": True}
+            return self.w2(self.projected, **w2_kwargs) if output is None else self.w2(self.projected, output=output, **w2_kwargs)
         w1_kwargs = {} if encoded_bases is None else {"encoded_bases": encoded_bases, "prequantized": True}
         proj = self.w1(source, **w1_kwargs)
         if self._fuse_w2_mxfp8 and self._fused_compiled is not None:

@@ -73,9 +73,15 @@ class PreparedVocabularyProjection:
                 or output.shape[0] < rows):
             raise ValueError("vocabulary row indices require one device int64 index per expanded output row")
         from .tensor_fp8 import TensorFP8Projection, TensorFP8Weight
+        from hyperflare_recipes.recipes.mistral5.rabitq_head import RabitqProjection, RabitqTargetHead
 
         self.row_indices = row_indices
-        if isinstance(weight, torch.Tensor):
+        if isinstance(weight, RabitqTargetHead):
+            if plan_override is not None:
+                raise ValueError("vocabulary projection plan_override is not supported for RabitqTargetHead")
+            self.projection = RabitqProjection(source, weight, local_output,
+                session=session, name=f"{name}.projection")
+        elif isinstance(weight, torch.Tensor):
             if plan_override is not None:
                 raise ValueError("vocabulary projection plan_override requires a quantized head weight")
             self.projection = UnquantizedProjection(source, weight, local_output,
